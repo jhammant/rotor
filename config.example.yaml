@@ -1,0 +1,32 @@
+# rotor settings. Copy to ~/.config/rotor/config.yaml (or point ROTOR_CONFIG at it). Every section is optional.
+
+# Where your registry lives. Keep it out of any repo: it's a map of your infrastructure.
+registry: ~/.config/rotor/registry.yaml
+
+# Env and JSON files on this machine that rotor searches for copies of a secret (by fingerprint, never by value).
+local:
+  scan: ["~/.env", "~/code/*/.env*", "~/code/*/*/.env*"]
+
+# GitHub Actions secrets (listed by name with the gh CLI; GitHub never shows values). auto: used when gh is
+# installed and logged in. true: required, so a failed listing stops a rotation. false: never.
+github: auto
+
+# Railway is used when the Railway CLI is logged in on this machine (rotor reuses its token).
+railway:
+  workspaces: []            # empty: every workspace your login can see
+  dormant: []               # project/service/environment labels to write but never redeploy (no deployable source)
+
+# Remote machines, reached with ssh (BatchMode: keys only). Each name becomes a place kind in the registry,
+# e.g. web1:/srv/app/.env:API_KEY. The agent rotor ships over ssh needs python3 3.11+ on the host.
+hosts:
+  web1:
+    ssh: web1               # ssh destination (a Host from ~/.ssh/config works); defaults to the name
+    sudo: true              # run as root via passwordless sudo, to read root-only files and talk to docker
+    compose_root: /srv      # docker compose projects live below here; running services with a restart policy
+                            # that use a rotated value are recreated (default: search 3 directories up)
+    scan: ["/srv/*/.env*", "/srv/*/*.env"]
+  jobs:
+    ssh: web1
+    sudo: true
+    container: {incus: jobs}   # or {docker: <container name>}: files inside a container on that host
+    scan: ["/opt/jobs/*/.env"]

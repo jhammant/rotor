@@ -1,0 +1,181 @@
+# rotor
+
+**Rotate a leaked secret everywhere it lives, prove the new one works, then kill the old one.**
+
+When a platform that holds your environment variables is breached, every key in it has to be replaced, and each key
+is usually copied into more places than you remember. A hosted app, its worker, a GitHub Actions secret, an `.env` on
+a server, a container on that server, a job runner, your laptop. Rotating by hand means finding every copy, pasting the
+new value into each one, redeploying, hoping nothing still holds the old one, and only then revoking it. Miss one copy
+and that app breaks the moment you revoke.
+
+rotor does that loop for you:
+
+1. **Finds every copy by value, not by name.** It fingerprints every variable on Railway, every env and JSON file it
+   is told to scan on this machine and on your servers (over ssh, including root-only files and files inside
+   containers), and your Claude Code MCP config, then matches the secret's fingerprint. A copy under a different
+   variable name, or in a cron job's config nobody remembers, is still found.
+2. **Creates the new value**, through the provider's API where one exists (AWS IAM, Twilio, Clerk, Clerk webhooks, and
+   your apps' own secrets). Where there is no API (Stripe, OpenAI, Google OAuth, GitHub App keys, Discord webhooks,
+   and others), it queues a task: you open the page, create the key and paste it into the Rotor menu bar app.
+   Nothing times out, so you can do it whenever suits.
+3. **Checks the new value before writing it anywhere:** it works with the provider, and it belongs to *the same
+   account* as the old one, so a valid key from someone else's account can't slip in.
+4. **Writes it everywhere at once,** then redeploys each Railway service once and recreates the docker compose
+   services that were running with the old value.
+5. **Proves the switch:** it reads every copy back and checks the running containers' environment. Optionally it calls
+   your app with the new key, which must be accepted, and the old one, which must be refused.
+6. **Retires the old value only when all of that passed.** For keys made by hand it waits until the provider
+   refuses the old key, so you know you really deleted it.
+
+`rotor audit` runs on a schedule. It flags apps quietly running on a key the provider now refuses, leaked keys that
+still work, keys older than 90 days, and secrets nobody has registered.
+
+rotor was built for exactly this clean-up after Railway's October 2026 breach, across Railway, a home server, containers
+on it and a laptop. It is v0.1: it works and is tested on that kind of setup, but it is young.
+
+## What's different
+
+Other tools in this space: [rotate-cli](https://rotate-cli.crafter.run/docs) has many more provider integrations, and
+[vercel-rotate](https://www.pkgstats.com/pkg:vercel-rotate) is built around Vercel. Pick whichever fits. rotor's
+angle is a mix of hosted and self-hosted machines, and proving each step:
+
+- It discovers copies by fingerprint across PaaS variables **and** your own servers and containers, rather than by
+  known variable names on known platforms.
+- It restarts only the compose services that are actually running with the old value.
+- It verifies by reading every copy back, and can check that the new key is accepted and the old one refused by the
+  live service.
+- It refuses a click-through key that belongs to a different account from the old one.
+- Click-through keys are asynchronous: a queue and a menu bar app, not a terminal prompt that times out.
+- It ships a [Claude Code skill](skill/SKILL.md), so an agent can audit, plan and queue rotations without ever seeing
+  a secret value.
+
+## Install
+
+macOS is the supported platform: Keychain holds pending values, and the Rotor app is a macOS menu bar app. Python 3.11+.
+
+```bash
+pipx install "rotor-secrets[aws,github] @ git+https://github.com/jhammant/rotor"
+# or, from a clone:
+git clone https://github.com/jhammant/rotor && ln -s "$PWD/rotor/bin/rotor" ~/.local/bin/rotor
+pip install pyyaml boto3 "pyjwt[crypto]"
+```
+
+`boto3` is only needed for AWS keys, and `pyjwt[crypto]` only for GitHub App keys. Depending on where your secrets live,
+rotor also uses:
+- the Railway CLI's login;
+- `gh` for GitHub Actions secrets;
+- your default AWS profile, with IAM rights;
+- the Clerk CLI;
+- ssh keys to your servers, with passwordless sudo where files are root-only.
+
+## Quick start
+
+```bash
+mkdir -p ~/.config/rotor && chmod 700 ~/.config/rotor
+cp config.example.yaml ~/.config/rotor/config.yaml        # your hosts and where to scan
+cp registry.example.yaml ~/.config/rotor/registry.yaml    # your secrets: how each is rotated, where it's read from
+rotor check                 # does each registered secret's current value still work?
+rotor where openai          # every copy of one secret, and what rotating it would touch
+rotor queue --leaked        # queue every secret marked leaked: true
+rotor inbox                 # what's waiting for you (or use the Rotor app)
+rotor tick                  # deploy what's ready, notice retired keys (run this every few minutes)
+```
+
+The registry holds no values, but it is a map of your infrastructure: keep it private, out of any repo.
+
+To schedule it, run `rotor tick` every 5 minutes and `bin/audit-job.sh` weekly, with launchd, cron or anything else.
+The Rotor app also runs a tick every minute while it's open.
+
+### The Rotor app
+
+```bash
+cd apps/RotorBar && ./build.sh --install     # builds and ad-hoc signs ~/Applications/RotorBar.app
+./demo.sh                                    # try it on sample data first: nothing real is read or changed
+open ~/Applications/RotorBar.app             # the real thing
+```
+
+<img src="docs/rotorbar.png" alt="The Rotor menu bar app with a key waiting to be pasted" width="380">
+
+A key icon in the menu bar shows how many things need you. Each task has three parts:
+- an **Open page** button;
+- what to click;
+- a password-style field for the new key, or a button that picks up a downloaded key file.
+
+The value goes to rotor on stdin. It never touches the clipboard or a command line. When everything is in, rotor
+deploys, and a "delete the old key" task follows for each one.
+
+## Places
+
+| Place | What it is |
+|---|---|
+| `railway:<project>/<service>/<environment>:<VAR>` | A Railway variable. Reference variables (`${{other.VAR}}`) are left alone; they follow their source. |
+| `local:<path>:<KEY>` | An env file (`KEY=value`) or a JSON file (`dotted.key`) on this machine. |
+| `<host>:<path>:<KEY>` | The same on a host from `config.yaml`, over ssh, as root with `sudo: true`, inside its container if it has one. |
+| `github:<owner>/<repo>:<NAME>` | A GitHub Actions secret (write-only, so list it under `also:`). |
+| `keychain:<service>` | A macOS Keychain password, for a value a person needs. |
+| `mcp:<server>:<VAR>` | An env var of a Claude Code MCP server in `~/.claude.json`. |
+
+## Providers and checks
+
+| Provider | How the new value is made |
+|---|---|
+| `random` | Your app's own secret: a new random value. |
+| `aws_access_key`, `aws_ses_smtp` | A new IAM access key (or SES SMTP login). The old key is switched off, not deleted. |
+| `twilio` | A secondary auth token, promoted after the deploy. |
+| `clerk` | Clerk's Platform API, with a grace period on the old key. |
+| `clerk_webhook` | Rotates a Clerk webhook's signing secret in Svix. |
+| `handoff` | Anything with a web page: you create the key, rotor does the rest. |
+
+**Checks** prove a key works with read-only or deliberately invalid requests:
+- aws, ses_smtp, twilio, clerk, stripe, openai, anthropic, openrouter, perplexity, elevenlabs, resend, posthog,
+  sendgrid, discord, google_oauth_client, github_oauth_client, github_app_key, turnstile, smtp, http_bearer.
+
+**Same-account checks** exist for Stripe, Clerk, Discord, AWS, ElevenLabs and PostHog.
+
+The full registry field reference is in [skill/SKILL.md](skill/SKILL.md), and [registry.example.yaml](registry.example.yaml)
+shows each kind.
+
+## Security model
+
+- **Values are never printed, logged or put on a command line.** They travel on stdin, including to remote hosts,
+  where the script and its data go over ssh's stdin. Keychain writes use `security -i`.
+- **Fingerprints are keyed** (an HMAC with a random per-install key), so a fingerprint in a log or on screen can't be
+  used to test password guesses.
+- **Pending values** are kept in Keychain between "you pasted it" and "it's deployed and verified". Logs and job files
+  hold only stages, messages and fingerprints.
+- **File edits are safe:**
+  - an edit refuses values that would break out of their line;
+  - files are swapped in atomically, keeping owner and mode;
+  - backups go to a private directory (`~/.local/state/rotor/backups`, and `~/.rotor-backups` on hosts), never beside
+    the file; `rotor prune-backups` removes them.
+- **Fail-closed:** if any host, Railway service or file can't be read, a rotation stops before changing anything,
+  because a copy it couldn't see would be left on a dead key. Nothing is retired unless every copy was written and
+  verified.
+- **Credentialed HTTP** goes over https only and never follows redirects.
+- **Trust boundaries:**
+  - The registry and config are trusted input, like code: they decide where secrets are written and which hosts
+    rotor logs into.
+  - With `sudo: true`, rotor runs a Python script as root on that host. That script is `rotor/agent.py`, sent over
+    ssh each time, standard library only.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Limitations
+
+- macOS only for now. Linux needs a secret store in place of Keychain, and the app is macOS-only.
+- Hosted platforms: Railway only so far. Vercel, Render, Fly.io and Netlify places would be welcome.
+- A key with no provider API stays a click-through each time. Stripe secret keys, Google OAuth client secrets and
+  GitHub App keys have no API anywhere.
+- More API providers (OpenAI admin keys, ElevenLabs service accounts, Resend, OpenRouter provisioning keys, Discord via
+  a bot, Cloudflare Turnstile) would turn more click-throughs into one-time setups.
+
+## Development
+
+```bash
+python3 -W error::ResourceWarning -m unittest discover -s tests      # no network, no real files outside temp dirs
+cd apps/RotorBar && ./build.sh                                       # builds the app and runs its self-test
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

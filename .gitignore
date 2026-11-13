@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+.project-map/
+apps/RotorBar/build/
+# your own settings and registry belong in ~/.config/rotor, never in the repo
+registry.yaml
+config.yaml
+*.egg-info/
+build/
+dist/

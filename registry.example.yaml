@@ -1,0 +1,74 @@
+# rotor registry: every secret rotor knows, how it is replaced, and where its current value is read from.
+# Copy to ~/.config/rotor/registry.yaml. It holds no values, but it is a map of your infrastructure, so keep it private.
+#
+# Copies are found by fingerprint when you rotate, so list only the `source` place, plus write-only places
+# (GitHub secrets, Keychain) under `also:`. Field reference: skill/SKILL.md. Place syntax: README.md.
+# `leaked: true` makes `rotor audit` nag while the value still works; `rotor queue --leaked` queues them all.
+
+secrets:
+  # An app's own secret (signing key, shared token): a new random value, written everywhere the old one is.
+  app-session-secret:
+    provider: random
+    source: railway:shop/web/production:SESSION_SECRET
+    health:
+      - {url: "https://shop.example.com/api/admin/ping", header: X-Admin-Key}   # new accepted, old refused
+
+  # A secret on your own server; containers using it are found and restarted.
+  api-internal-token:
+    provider: random
+    source: web1:/srv/api/.env:INTERNAL_TOKEN
+    also: ["github:you/api:INTERNAL_TOKEN"]
+
+  # Keep the old value valid for a while after rotating (forms or tokens already handed out).
+  signup-token:
+    provider: random
+    source: railway:shop/web/production:SIGNUP_TOKEN_SECRET
+    previous: {var: SIGNUP_TOKEN_SECRET_PREVIOUS, until_var: SIGNUP_TOKEN_SECRET_PREVIOUS_VALID_UNTIL, hours: 4}
+
+  # AWS access keys: created and switched off through IAM (uses your default AWS profile).
+  aws-mailer:
+    provider: aws_access_key
+    check: aws
+    source: {id: "railway:shop/worker/production:AWS_ACCESS_KEY_ID", secret: "railway:shop/worker/production:AWS_SECRET_ACCESS_KEY"}
+
+  # Clerk: rotated through Clerk's Platform API with a grace period (the Clerk CLI must be logged in).
+  clerk-shop:
+    provider: clerk
+    source: railway:shop/web/production:CLERK_SECRET_KEY
+    config: {app: app_XXXXXXXXXXXXXXXXXXXXXXXXXXX, instance: production, grace_hours: 2}
+
+  # A provider with no key API: rotor queues a task for you (Rotor app or `rotor inbox`), then does the rest.
+  openai:
+    provider: handoff
+    title: OpenAI (shop)
+    check: openai
+    prefix: sk-
+    source: railway:shop/web/production:OPENAI_API_KEY
+    url: https://platform.openai.com/api-keys
+    steps: Create a new secret key in the same project and paste it into Rotor.
+    retire: Revoke the old key on the same page.
+    leaked: true
+
+  # A Discord webhook: same flow; the new webhook must be in the same channel as the old one.
+  discord-alerts:
+    provider: handoff
+    title: "Discord webhook: #alerts"
+    check: discord
+    prefix: https://discord.com/api/webhooks/
+    source: railway:shop/web/production:DISCORD_WEBHOOK_URL
+    also: ["github:you/shop:DISCORD_WEBHOOK_URL"]
+    url: https://discord.com/channels/@me
+    steps: Channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL, then paste it into Rotor.
+    retire: Delete the old webhook.
+
+  # Something other people depend on: rotor won't touch it without --confirmed.
+  partner-api-key:
+    provider: random
+    source: railway:shop/web/production:PARTNER_API_KEY
+    confirm: "Our partner calls us with this key: agree a switch time with them first."
+
+# Decisions about secret-looking values you don't rotate here. The audit only raises values that are neither
+# registered nor listed below.
+known:
+  - {var: SENTRY_DSN, status: ignore, reason: "Public by design."}
+  - {var: POSTGRES_PASSWORD, status: deferred, reason: "Internal-only database; rotate with a maintenance window."}

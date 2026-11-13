@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "j-20261112T150000Z-ab12",
+      "created": "2026-11-12T15:00:00Z",
+      "reason": "Railway breach follow-up",
+      "status": "waiting for you",
+      "counts": {"waiting": 3, "ready": 2, "applying": 0, "retire": 0, "done": 0, "kept": 0, "skipped": 0, "failed": 0},
+      "can_apply": true,
+      "summary": "3 keys need you, 2 ready to deploy"
+    },
+    {
+      "id": "j-20261110T090000Z-cd34",
+      "created": "2026-11-10T09:00:00Z",
+      "reason": "scheduled rotation",
+      "status": "finished",
+      "counts": {"waiting": 0, "ready": 0, "applying": 0, "retire": 0, "done": 4, "kept": 0, "skipped": 1, "failed": 0},
+      "can_apply": false,
+      "summary": "4 rotated, 1 skipped"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "j-20261112T150000Z-ab12/elevenlabs-api-key",
+      "job": "j-20261112T150000Z-ab12",
+      "secret": "elevenlabs-api-key",
+      "kind": "value",
+      "title": "ElevenLabs: create a new API key",
+      "url": "https://elevenlabs.io/app/settings/api-keys",
+      "steps": "Click Create API Key, name it, copy the key, then paste it below.",
+      "prefix": "sk_",
+      "message": ""
+    },
+    {
+      "id": "j-20261112T150000Z-ab12/google-oauth-client",
+      "job": "j-20261112T150000Z-ab12",
+      "secret": "google-oauth-client",
+      "kind": "download",
+      "title": "Google: download a new OAuth client file",
+      "url": "https://console.cloud.google.com/apis/credentials",
+      "steps": "Create a new client secret and click Download JSON.",
+      "prefix": "",
+      "message": "No new download found yet."
+    },
+    {
+      "id": "j-20261112T150000Z-ab12/resend-api-key",
+      "job": "j-20261112T150000Z-ab12",
+      "secret": "resend-api-key",
+      "kind": "retire",
+      "title": "Resend: delete the old API key",
+      "url": "https://resend.com/api-keys",
+      "steps": "Delete the key ending in the old fingerprint, then press Done.",
+      "prefix": "",
+      "message": ""
+    }
+  ]
+}

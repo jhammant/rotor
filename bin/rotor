@@ -1,0 +1,7 @@
+#!/bin/sh
+# rotor CLI wrapper: works from anywhere, including through a symlink on the PATH. Background jobs (launchd, cron, the Rotor
+# app) get a minimal PATH whose python3 can be an old one without rotor's libraries, so pin the interpreter.
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+PY=${ROTOR_PYTHON:-/opt/homebrew/bin/python3}
+[ -x "$PY" ] || PY=$(command -v python3)
+exec env PYTHONPATH="$ROOT" "$PY" -P -u -m rotor "$@"
