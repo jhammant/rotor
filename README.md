@@ -14,10 +14,10 @@ rotor does that loop for you:
    is told to scan on this machine and on your servers (over ssh, including root-only files and files inside
    containers), and your Claude Code MCP config, then matches the secret's fingerprint. A copy under a different
    variable name, or in a cron job's config nobody remembers, is still found.
-2. **Creates the new value**, through the provider's API where one exists (AWS IAM, Twilio, Clerk, Clerk webhooks, and
-   your apps' own secrets). Where there is no API (Stripe, OpenAI, Google OAuth, GitHub App keys, Discord webhooks,
-   and others), it queues a task: you open the page, create the key and paste it into the Rotor menu bar app.
-   Nothing times out, so you can do it whenever suits.
+2. **Creates the new value**, through the provider's API where one exists (AWS IAM, Twilio, Clerk, Clerk webhooks,
+   OpenAI after a [one-time setup](#one-time-setup), and your apps' own secrets). Where there is no API (Stripe, Google
+   OAuth, GitHub App keys, Discord webhooks, and others), it queues a task: you open the page, create the key and paste
+   it into the Rotor menu bar app. Nothing times out, so you can do it whenever suits.
 3. **Checks the new value before writing it anywhere:** it works with the provider, and it belongs to *the same
    account* as the old one, so a valid key from someone else's account can't slip in.
 4. **Writes it everywhere at once,** then redeploys each Railway service once and recreates the docker compose
@@ -104,6 +104,24 @@ A key icon in the menu bar shows how many things need you. Each task has three p
 The value goes to rotor on stdin. It never touches the clipboard or a command line. When everything is in, rotor
 deploys, and a "delete the old key" task follows for each one.
 
+### One-time setup
+
+Some providers make and delete keys only through an admin API, which needs an admin credential. You supply that
+credential once, and from then on rotor rotates that provider's keys with no page to open and nothing to paste.
+OpenAI is the first: its dashboard can't be automated, but its Admin API can create and delete project keys.
+
+```bash
+rotor setup openai-admin    # paste the admin key when asked (or pipe it in); it is read from stdin, never an argument
+rotor setup --list          # which admin credentials are stored, by name
+```
+
+You don't have to do it up front. Queue an OpenAI key without it and the Rotor app shows one **One-time setup** task
+(however many keys need it), with the page that creates the admin key and a paste box. rotor checks the key with a
+read-only call, stores it, and the waiting keys deploy like any automatic one.
+
+An admin credential is powerful, so rotor keeps it only in the macOS Keychain (`rotor/admin/<name>`). It is never
+written to the registry, a job file or a log, and it is only ever sent to the API it belongs to.
+
 ## Places
 
 | Place | What it is |
@@ -124,13 +142,19 @@ deploys, and a "delete the old key" task follows for each one.
 | `twilio` | A secondary auth token, promoted after the deploy. |
 | `clerk` | Clerk's Platform API, with a grace period on the old key. |
 | `clerk_webhook` | Rotates a Clerk webhook's signing secret in Svix. |
+| `openai` | Automatic after a one-time admin key (`rotor setup openai-admin`). A new service-account key in the old key's project, through OpenAI's Admin API; the old key is deleted once the new one is verified. |
 | `handoff` | Anything with a web page: you create the key, rotor does the rest. |
 
 **Checks** prove a key works with read-only or deliberately invalid requests:
 - aws, ses_smtp, twilio, clerk, stripe, openai, anthropic, openrouter, perplexity, elevenlabs, resend, posthog,
   sendgrid, discord, google_oauth_client, github_oauth_client, github_app_key, turnstile, smtp, http_bearer.
 
-**Same-account checks** exist for Stripe, Clerk, Discord, AWS, ElevenLabs and PostHog.
+**Same-account checks** exist for Stripe, Clerk, Discord, AWS, ElevenLabs and PostHog. The `openai` provider checks
+the project instead: the new key must be listed in the old key's project.
+
+OpenAI lists keys only in redacted form (their start and last few characters). rotor acts on a key only when exactly
+one listed key matches. If none or several do, it stops before creating anything, or leaves you a "delete the old
+key" task saying why, rather than guess.
 
 The full registry field reference is in [skill/SKILL.md](skill/SKILL.md), and [registry.example.yaml](registry.example.yaml)
 shows each kind.
@@ -143,6 +167,8 @@ shows each kind.
   used to test password guesses.
 - **Pending values** are kept in Keychain between "you pasted it" and "it's deployed and verified". Logs and job files
   hold only stages, messages and fingerprints.
+- **Admin credentials** (see [One-time setup](#one-time-setup)) live only in Keychain, are read from stdin, are
+  checked with a read-only call before they are stored, and are sent only to their own provider's API.
 - **File edits are safe:**
   - an edit refuses values that would break out of their line;
   - files are swapped in atomically, keeping owner and mode;
@@ -166,8 +192,10 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - Hosted platforms: Railway only so far. Vercel, Render, Fly.io and Netlify places would be welcome.
 - A key with no provider API stays a click-through each time. Stripe secret keys, Google OAuth client secrets and
   GitHub App keys have no API anywhere.
-- More API providers (OpenAI admin keys, ElevenLabs service accounts, Resend, OpenRouter provisioning keys, Discord via
-  a bot, Cloudflare Turnstile) would turn more click-throughs into one-time setups.
+- More API providers (ElevenLabs service accounts, Resend, OpenRouter provisioning keys, Discord via a bot, Cloudflare
+  Turnstile) would turn more click-throughs into one-time setups, the way OpenAI's admin key does.
+- The `openai` provider is new and was built against OpenAI's API reference with a stand-in API; try it on one
+  unimportant key first.
 
 ## Development
 

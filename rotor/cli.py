@@ -1,6 +1,6 @@
 """rotor: rotate secrets everywhere they live. Run `rotor <command> -h` for options."""
-import argparse, fcntl, glob, json, os, re, sys
-from . import config, engine, jobs, places, providers
+import argparse, fcntl, getpass, glob, json, os, re, sys
+from . import admin, config, engine, jobs, places, providers
 
 
 def lock_down():
@@ -43,6 +43,28 @@ def inbox(a):
     print(json.dumps(reply))
 
 
+def setup(a):
+    """`rotor setup <name>`: take an admin credential on stdin (typed unseen at a terminal), check it with its
+    provider, and keep it in Keychain. Prints ok or failed and why, never the credential."""
+    if a.list:
+        for name, cred in sorted(admin.CREDENTIALS.items()):
+            print(f"{name:24} {'stored' if admin.have(name) else 'missing':8} {cred['title']}")
+        return
+    cred = admin.CREDENTIALS.get(a.name)
+    if not cred:
+        raise providers.RotorError(f"name the admin credential to set up: {', '.join(sorted(admin.CREDENTIALS))} (`rotor setup --list`)")
+    if sys.stdin.isatty():
+        print(f"{cred['title']}: {cred['steps']}\n  page: {cred['url']}")
+        text = getpass.getpass("Paste it here (it isn't shown): ")
+    else:
+        text = sys.stdin.read(providers.MAX_DOWNLOAD + 1)
+    reply, freed = jobs.supply(a.name, text)
+    print(f"{'ok' if reply['ok'] else 'failed'}: {reply['message']}"
+          + (f"; {freed} queued key{'s' if freed != 1 else ''} will now rotate with no clicks" if freed else ""))
+    if not reply["ok"]:
+        sys.exit(1)
+
+
 def main(argv=None):
     lock_down()
     ap = argparse.ArgumentParser(prog="rotor", description=__doc__)
@@ -76,6 +98,10 @@ def main(argv=None):
     p.add_argument("action", nargs="?", choices=["submit", "done", "skip", "apply"])
     p.add_argument("target", nargs="?", metavar="TASK_OR_JOB", help="a task id (job/secret) for submit, done and skip; a job id for apply")
     p.add_argument("--json", action="store_true"); p.add_argument("--latest-download", action="store_true")
+    p = sub.add_parser("setup", help="one-time: store an admin credential (read from stdin, kept only in Keychain) so a "
+                                     "provider's keys rotate with no clicks")
+    p.add_argument("name", nargs="?", help="e.g. openai-admin"); p.add_argument("--list", action="store_true",
+                                                                               help="which admin credentials are stored, by name")
     sub.add_parser("tick", help="deploy what is ready, confirm retired keys, prune old jobs (quietly does nothing if rotor is busy)")
     p = sub.add_parser("inventory", help="every secret-looking value, grouped by fingerprint")
     p.add_argument("--unregistered", action="store_true", help="only values the registry doesn't know")
@@ -86,9 +112,12 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.cmd == "list":
+            stored = {}  # admin credential name -> is it in Keychain
             for sid, spec in sorted(engine.registry().items()):
                 prov = providers.PROVIDERS.get(spec.get("provider"))
-                how = "automatic" if prov and prov.automatic else "click"
+                if prov and prov.admin and prov.admin not in stored:
+                    stored[prov.admin] = admin.have(prov.admin)
+                how = "click" if not (prov and prov.automatic) else "automatic" if not prov.admin or stored[prov.admin] else "setup"
                 print(f"{sid:38} {spec.get('provider', '?'):15} {how:9} last rotated {engine.last_rotated(sid) or 'never (by rotor)'}")
         elif a.cmd == "check":
             engine.check(a.ids or None)
@@ -137,6 +166,8 @@ def main(argv=None):
                 sys.exit(1)
         elif a.cmd == "inbox":
             inbox(a)
+        elif a.cmd == "setup":
+            setup(a)
         elif a.cmd == "tick":
             jobs.tick(lambda line: print(line, flush=True))
         elif a.cmd == "inventory":

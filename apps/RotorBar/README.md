@@ -1,12 +1,15 @@
 # RotorBar
 
 A menu bar app for rotor's inbox. Rotation is asynchronous: rotor queues what only you can do (paste a new key, download a
-file, delete an old key) and RotorBar shows it, so nothing waits on a page that opened while you were away.
+file, delete an old key, supply a provider's admin key once) and RotorBar shows it, so nothing waits on a page that
+opened while you were away.
 
 - Menu bar icon: a key, with the number of things waiting when there are any.
 - Panel: each job's summary (with **Deploy now** when something is ready), then each task with its steps, an
   **Open page** button (https only), and the right answer box: paste a key, "I've downloaded it", or "Done". Every task
   can be skipped. Each answer's result shows inline.
+- A task marked **One-time setup** asks for a provider's admin key (OpenAI's, for now) in the same secure box. rotor
+  checks it, keeps it only in Keychain, and from then on rotates that provider's keys with no clicks.
 - A native notification (no sound) when the count goes up. Refreshes every 60 s, when the panel opens and after every action.
 
 Every minute it also runs `rotor tick`, which deploys ready keys and notices an old key that is now refused.

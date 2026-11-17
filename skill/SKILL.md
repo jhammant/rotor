@@ -8,6 +8,7 @@ description: Rotate API keys, tokens, passwords and signing secrets everywhere t
 `rotor` (on the PATH; settings in `~/.config/rotor/config.yaml`, secrets described in `~/.config/rotor/registry.yaml`) finds every copy of a secret by fingerprint, creates the new value
 (through the provider's API, or a one-click handoff where no API exists), writes it everywhere, redeploys or restarts
 what uses it, checks the running software picked it up, and retires the old value. It never prints values.
+Some providers (OpenAI so far) are automatic after a **one-time setup**: the user supplies an admin key once.
 
 Rotation is asynchronous. Claude never waits on the user's clicks: it **queues** a job, the user supplies the
 click-through keys whenever they are free (the RotorBar menu bar app, or `rotor inbox`), and **`rotor tick`** deploys what is ready.
@@ -20,13 +21,15 @@ click-through keys whenever they are free (the RotorBar menu bar app, or `rotor 
 | `rotor audit` | What needs doing: keys the provider now refuses (broken apps), leaked keys still live, keys over 90 days old, unregistered secrets. Start here. |
 | `rotor check [id...]` | Does each registered secret's current value still work? About 30 s for everything. |
 | `rotor where <id>` | Every copy of that secret and what rotating it would touch. Same as a dry run. Stops if a host or Railway service couldn't be read (`--partial` shows what was found anyway). |
-| `rotor queue <id> [<id> ...]` or `rotor queue --leaked` | Plan everything once and create a **job**. Click-through (`handoff`) keys wait for the user in the inbox; automatic ones are ready. Unknown, already-queued and `confirm:` entries are skipped with a reason. Never opens a page, creates a value or deploys. Takes `--confirmed`, `--accept-suspects`, `--accept-unverified-account`, `--reason`. |
-| `rotor inbox [--json]` | What needs the user: each job with its status and one-line summary, and the tasks (give a new key, delete an old key). `--json` is the contract the RotorBar app reads. |
+| `rotor queue <id> [<id> ...]` or `rotor queue --leaked` | Plan everything once and create a **job**. Click-through (`handoff`) keys wait for the user in the inbox; automatic ones are ready; ones whose provider needs an admin key that isn't stored yet wait on one shared setup task. Unknown, already-queued and `confirm:` entries are skipped with a reason. Never opens a page, creates a value or deploys. Takes `--confirmed`, `--accept-suspects`, `--accept-unverified-account`, `--reason`. |
+| `rotor inbox [--json]` | What needs the user: each job with its status and one-line summary, and the tasks (give a new key, delete an old key, a one-time setup). `--json` is the contract the RotorBar app reads. |
+| `rotor setup --list` | Which admin credentials (one-time setups) are stored in Keychain, by name. Safe to run. |
+| `rotor setup <name>` | **The user's command, not Claude's.** Reads an admin credential from stdin (typed unseen at a terminal), checks it with a read-only call, stores it in Keychain as `rotor/admin/<name>`, prints `ok` or `failed`. Names: `openai-admin`. |
 | `rotor inbox submit <task>` / `done <task>` / `skip <task>` / `apply <job>` | What the app does for the user, one `{"ok", "message"}` line each. `submit` reads the new key from **stdin** (never an argument), or takes `--latest-download` for a key file. `done` confirms the old key is gone. `apply` deploys what is ready without waiting for the rest. |
 | `rotor tick` | One pass: deploy every job that has ready keys and nothing outstanding (or that `apply` was pressed on), notice old keys that are now refused, prune jobs finished 30+ days ago. Exits quietly if a rotation or tick is already running. |
 | `rotor rotate <id> [<id> ...] --go` | Rotate automatic-provider secrets in one run: one scan, one deploy per service, old values retired last. Without `--go` it's a dry run. Refuses `handoff` entries ("go through `rotor queue`") unless `--interactive`, which opens their pages and watches the clipboard. |
 | `rotor rotate --leaked --go` | Every registry entry marked `leaked: true`, in registry order. `confirm:` entries are listed as skipped unless `--confirmed`. |
-| `rotor list` | Registered secrets, automatic or click, last rotated. |
+| `rotor list` | Registered secrets; automatic, click, or setup (automatic once its admin key is supplied); last rotated. |
 | `rotor inventory [--unregistered]` | Every secret-looking value grouped by fingerprint, with where it lives. |
 
 `rotate` options: `--interactive` (allow click-through keys here), `--no-open` (don't open the page), `--from-clipboard`
@@ -47,6 +50,11 @@ clicked-through key even if rotor can't tell which account it is from; use only 
    their clipboard, don't wait for them. RotorBar shows a task per key with the page, what to click, and a paste box (or a
    button that takes the newest downloaded key file). Each key is checked on submit (shape, the provider's own check,
    same account as the old key) and kept in Keychain, never in the job file.
+   **Setup tasks.** If the queue output says "one-time setup: N keys wait for the OpenAI admin key", the inbox has one
+   task of kind `setup` (id `setup/openai-admin`) shared by all of them. Tell the user in one line ("the Rotor app is
+   asking for an OpenAI admin key, once; after that these rotate by themselves") and stop. The task gives them the page
+   (platform.openai.com/settings/organization/admin-keys) and a paste box; `rotor setup openai-admin` in their own
+   terminal does the same. Once it is supplied, those keys are ordinary automatic ones and the next tick deploys them.
 4. Deploying happens in `rotor tick`: it starts by itself when the last waiting key is supplied, when the user presses
    "Deploy now" (`inbox apply`), and every time the app runs a tick. Automatic providers only create their new
    value then, so Clerk's grace clock starts when the deploy does. To start it yourself run `rotor tick` with
@@ -54,7 +62,8 @@ clicked-through key even if rotor can't tell which account it is from; use only 
    notification), then read `rotor inbox`; the tick's own output is in `~/.local/state/rotor/tick.log`.
 5. After the deploy each key ends in one stage: **done** (verified, old value retired), **retire** (a click-through key,
    deployed and verified: the user deletes the old key on the provider's page, and a tick marks it done once the provider
-   refuses it), **kept** (deployed but a problem stands, the message says which; the old value is left working), **skipped**
+   refuses it; an OpenAI key lands here too when rotor wouldn't delete the old key itself, and the task's message says
+   why, e.g. two keys look like it), **kept** (deployed but a problem stands, the message says which; the old value is left working), **skipped**
    or **failed** (the old key is untouched). Report the summary line from `rotor inbox` and any message on a kept or
    failed key. For a kept key fix the named problem and retire by hand, or queue it again.
 6. If a deploy is cut off midway, the item is marked failed ("cut off") and nothing is retired. The new value is kept in
@@ -69,6 +78,9 @@ For one automatic secret in a hurry, `rotor rotate <id> --go` (background) still
 - Never drive Chrome to a provider's key page, and never type a password or key into a page. Click steps are the user's;
   rotor takes the value they paste into the app (or the downloaded file). Never run `rotor inbox submit` with a value
   yourself, and never pass a value as an argument.
+- Admin keys are the user's alone. Claude never sees, types or pastes one: never run `rotor setup <name>` with input,
+  never `rotor inbox submit setup/...`, never read `rotor/admin/*` from Keychain, and never ask the user to paste an
+  admin key into the chat. Queue the job; the user supplies the key in the Rotor app or their own terminal.
 - Never open a provider page or the Rotor app for the user, and don't send notifications about a queued job: the app shows it.
 - Entries with `confirm:` change something other people depend on (e.g. a partner's key). Get the user's go-ahead,
   then pass `--confirmed`.
@@ -86,11 +98,11 @@ Each entry is keyed by an id:
 
 | Field | Meaning |
 |---|---|
-| `provider` | `random` (the app's own secret), `aws_access_key`, `aws_ses_smtp`, `twilio`, `clerk`, `clerk_webhook`, `handoff` |
+| `provider` | `random` (the app's own secret), `aws_access_key`, `aws_ses_smtp`, `twilio`, `clerk`, `clerk_webhook`, `openai` (automatic after the one-time `openai-admin` setup), `handoff` |
 | `source` | Where the current value is read: one place, or `{field: place}` for pairs (AWS `id`/`secret`) |
 | `also` | Write-only places (GitHub secrets, Keychain) that can't be found by scanning |
 | `check` | Liveness check name from `rotor/checks.py` |
-| `config` | Provider settings; any key ending `_from` names a place to read the setting from |
+| `config` | Provider settings; any key ending `_from` names a place to read the setting from. `openai`: `project` (an OpenAI project id), only needed when rotor can't find the old key's project by itself |
 | `url`, `steps`, `retire`, `prefix`, `file_glob`, `title` | Handoff only: the page, what to click, how to retire, the value's prefix, a download to wait for, and the task's heading in the app (default `<id>: create a new key`) |
 | `previous` | `{var, until_var, hours}`: keep the old value valid alongside (signup tokens). Written before the new value; rotor never deletes it, so remove it by hand after `until` |
 | `account` | Handoff only: the provider's account id the new key must belong to, for when the old key is dead and can't say |
@@ -112,20 +124,31 @@ running services with a restart policy are recreated (one-shot jobs pick the new
 - New API provider: subclass `Provider` in `rotor/providers.py` (`create`, `retire`), add it to `PROVIDERS`, and
   switch the handoff entries to it. Test it on a real rotation before trusting it.
 
-## Making more of it automatic
+## One-time setups (admin credentials)
 
-These handoffs can become automatic once the user creates an admin credential and it's stored in Keychain as
-`rotor/<name>` (the provider classes still need writing and testing when that happens):
+A provider whose keys are only made through an admin API gets a named admin credential in `rotor/admin.py`
+(`CREDENTIALS`) and a provider class with `admin = "<name>"`. The credential lives only in Keychain
+(`rotor/admin/<name>`); rotor asks for it with one `setup` task and uses it only against its own API.
 
-| Keychain name | Unlocks |
-|---|---|
-| `rotor/openrouter-provisioning` | All OpenRouter keys |
-| `rotor/openai-admin` | OpenAI project service-account keys |
-| `rotor/elevenlabs-admin` | ElevenLabs service-account keys |
-| `rotor/resend-admin` | Resend keys |
-| `rotor/discord-bot` | Discord webhooks (bot needs Manage Webhooks) |
-| `rotor/cloudflare` | Turnstile secrets |
-| Clerk CLI logged in to the account that owns the app | Clerk secret keys (`provider: clerk`) |
+| Name | State | Unlocks |
+|---|---|---|
+| `openai-admin` | built (`provider: openai`) | OpenAI project keys: a new service-account key per rotation, the old key deleted |
+| `openrouter-provisioning` | not built | All OpenRouter keys |
+| `elevenlabs-admin` | not built | ElevenLabs service-account keys |
+| `resend-admin` | not built | Resend keys |
+| `discord-bot` | not built | Discord webhooks (bot needs Manage Webhooks) |
+| `cloudflare` | not built | Turnstile secrets |
+
+Clerk secret keys are automatic already (`provider: clerk`) once the Clerk CLI is logged in to the account that owns
+the app.
+
+How `provider: openai` decides, so its messages make sense:
+- The project is `config.project`, else the one project whose key list shows the old key (OpenAI shows keys only as
+  their start and last characters). No match, or more than one, and it stops before creating anything; set
+  `config.project`. A pinned project that isn't where the old key really is gets refused.
+- The new key must be listed in that same project, or it is deleted again and nothing is written.
+- Retiring: a key rotor made earlier is retired by deleting its service account; any other key is deleted only if
+  exactly one listed key matches it. Otherwise nothing is deleted and the user gets a retire task with the reason.
 
 Never automatable (no API anywhere): Stripe secret keys, GitHub App keys, Google OAuth client secrets. Keep those as
 handoffs.

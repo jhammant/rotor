@@ -2,7 +2,7 @@
 import datetime, json, os, re, subprocess, time
 from concurrent.futures import ThreadPoolExecutor
 import yaml
-from . import agent, config, places, providers
+from . import admin, agent, config, places, providers
 from .checks import http
 from .places import Place, clean
 from .providers import RotorError
@@ -197,7 +197,9 @@ def plan(sid, spec, scanned=None, log=print, gh=None):
 
 def show_plan(sid, p, prov, log=print):
     live = prov.check(p["old"])
-    log(f"{sid}: {prov.__class__.__name__.lower()} ({'automatic' if prov.automatic else 'needs a click'}); "
+    need = prov.needs_setup()
+    log(f"{sid}: {prov.__class__.__name__.lower()} "
+        f"({'automatic after a one-time setup' if need else 'automatic' if prov.automatic else 'needs a click'}); "
         f"current value {', '.join(short(v) for v in p['old_fp'].values())} "
         f"{'still works' if live else 'is already refused' if live is False else '(no live check)'}")
     for f, ps in p["where"].items():
@@ -212,6 +214,9 @@ def show_plan(sid, p, prov, log=print):
         log(f"  {pl}: no compose project above it, so nothing restarts (fine for cron or jobs that read it each run)")
     for s in p["suspects"]:
         log(f"  ? {s} has the same name; GitHub hides values, so add it under also: if it holds this secret")
+    if need:
+        log(f"  one-time setup needed first: `rotor setup {need}` ({admin.CREDENTIALS[need]['title']}), or queue it and "
+            "supply it in the Rotor app")
     if prov.spec.get("upgrade") and not prov.automatic:
         log(f"  to make this automatic: {prov.spec['upgrade']}")
     for note in ([prov.spec["notes"]] if isinstance(prov.spec.get("notes"), str) else prov.spec.get("notes", [])):
@@ -505,6 +510,8 @@ def _retire(c, opts, log, state):
             except KeyboardInterrupt:
                 state["interrupts"] += 1
                 log(f"{sid}: retire interrupted; old value left working. Retire it by hand")
+            except providers.RetireByHand as e:
+                log(f"{sid}: old value left working: {clean(e)}. Retire it by hand")
             except Exception as e:
                 log(f"{sid}: retire failed ({type(e).__name__}); old value left working. Retire it by hand")
     finally:

@@ -6,12 +6,15 @@ deploys what is ready: one scan, one GitHub listing and one places.apply for the
 engine.rotate_many. A click-through key's old value is retired by the person (`inbox done`, or tick notices the
 provider now refuses it).
 
+A key whose provider works through an admin credential that isn't stored yet (admin.py) waits too, on one 'setup'
+task shared by every such key: task id setup/<credential name>. Once the credential is supplied they are automatic.
+
 Job files (<state>/jobs/<id>.json) hold stages and messages, never values. A job item's secret values live in the
 macOS Keychain as one JSON line under rotor/pending/<job>/<secret>: the new key from submit until it is deployed,
 then the old key until its retirement is confirmed. Both are deleted when the item reaches a final stage.
 """
 import base64, contextlib, datetime, fcntl, glob, json, os, re, stat, subprocess, sys, time
-from . import agent, config, engine, places, providers
+from . import admin, agent, config, engine, places, providers
 from .places import clean
 from .providers import RotorError
 
@@ -19,6 +22,7 @@ FINAL = ("done", "kept", "skipped", "failed")
 STAGES = ("waiting", "ready", "applying", "retire") + FINAL
 ID = re.compile(r"[A-Za-z0-9._-]+")
 TASK_ID = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+SETUP = "setup"  # where a job id would be in a setup task's id; job ids all start "j-", so it can't be one
 KEEP_DAYS = 30
 MAX_ROUNDS = 10  # a tick keeps going while there is work (a submit during a long deploy), but never forever
 RESULT = {"done": "rotated", "kept": "rotated, old kept", "skipped": "skipped", "failed": "failed"}
@@ -185,10 +189,42 @@ def _https(url):
     return url if isinstance(url, str) and url.startswith("https://") else ""  # the app opens this, so only ever https
 
 
+def _provider_class(spec):
+    return providers.PROVIDERS.get((spec or {}).get("provider"))
+
+
+def _has_check(spec):
+    """Can rotor ask the provider whether this entry's key still works? (The entry's check:, or the provider's own.)"""
+    return bool(spec and (spec.get("check") or getattr(_provider_class(spec), "default_check", None)))
+
+
+def _needs(item):
+    """The admin credential a waiting item is waiting for, or None."""
+    return item.get("needs") if item["stage"] == "waiting" and item.get("kind") == "setup" else None
+
+
+def _waiting_on(name):
+    """[(job id, secret id)] for every item, in any job, waiting for that admin credential; newest job first."""
+    return [(j["id"], sid) for j in reversed(all_jobs()) for sid in j["order"] if _needs(j["items"][sid]) == name]
+
+
+def _setup_task(name, waiting):
+    """The one task for an admin credential, however many keys wait for it."""
+    cred = admin.CREDENTIALS[name]
+    sids = [sid for _, sid in waiting]
+    shown = ", ".join(sids[:5]) + (f" and {len(sids) - 5} more" if len(sids) > 5 else "")
+    job = load(waiting[0][0])
+    return {"id": f"{SETUP}/{name}", "job": waiting[0][0], "secret": name, "kind": "setup", "title": f"One-time: {cred['title']}",
+            "url": _https(cred["url"]), "steps": f"{cred['steps']} After that rotor rotates {shown} with no clicks, now and every time.",
+            "prefix": cred["prefix"], "message": job["items"][waiting[0][1]].get("message", "") if job else ""}
+
+
 def _task(job, sid, item, spec):
     kind = "retire" if item["stage"] == "retire" else item.get("kind", "value")
     if kind == "retire":
-        url, steps = spec.get("retire_url", spec.get("url")), spec.get("retire", "Delete the old key.")
+        cls = _provider_class(spec)
+        url = spec.get("retire_url", spec.get("url")) or getattr(cls, "retire_url", None)
+        steps = spec.get("retire") or getattr(cls, "retire_steps", None) or "Delete the old key."
     else:
         url, steps = spec.get("url"), spec.get("steps", "Create a new key and copy it.")
     return {"id": f"{job['id']}/{sid}", "job": job["id"], "secret": sid, "kind": kind, "title": _title(sid, spec, kind),
@@ -201,7 +237,7 @@ def inbox():
         reg = engine.registry()
     except Exception:
         reg = {}
-    out_jobs, tasks = [], []
+    out_jobs, tasks, setups = [], [], set()
     for job in reversed(all_jobs()):
         c = counts(job)
         st = status(c)
@@ -210,7 +246,12 @@ def inbox():
                          "summary": summary(c)})
         for sid in job["order"]:
             item = job["items"][sid]
-            if item["stage"] in ("waiting", "retire") and TASK_ID.fullmatch(f"{job['id']}/{sid}"):
+            need = _needs(item)
+            if need:
+                if need not in setups and need in admin.CREDENTIALS:
+                    setups.add(need)
+                    tasks.append(_setup_task(need, _waiting_on(need)))
+            elif item["stage"] in ("waiting", "retire") and TASK_ID.fullmatch(f"{job['id']}/{sid}"):
                 tasks.append(_task(job, sid, item, reg.get(sid, {})))
     return {"version": 1, "jobs": out_jobs, "tasks": tasks}
 
@@ -255,10 +296,12 @@ def new_job_id():
     return f"j-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.urandom(2).hex()}"
 
 
-def _item(stage, message="", kind=None):
+def _item(stage, message="", kind=None, needs=None):
     item = {"stage": stage, "message": message, "since": time.time()}
     if kind:
         item["kind"] = kind
+    if needs:
+        item["needs"] = needs
     return item
 
 
@@ -299,8 +342,12 @@ def queue(ids, opts=None, log=print):
                 engine.show_plan(sid, p, prov, log)
                 if not prov.automatic and not reg[sid].get("file_glob"):
                     prov.require_anchor(p["old"])  # a doomed task is better refused now than after a person did the clicking
-                items[sid] = _item("ready" if prov.automatic else "waiting",
-                                   kind=None if prov.automatic else "download" if reg[sid].get("file_glob") else "value")
+                need = prov.needs_setup()
+                if need:  # automatic, but only once a person has supplied the admin credential it works through
+                    items[sid] = _item("waiting", kind="setup", needs=need)
+                else:
+                    items[sid] = _item("ready" if prov.automatic else "waiting",
+                                       kind=None if prov.automatic else "download" if reg[sid].get("file_glob") else "value")
             except Exception as e:
                 planned.remove(sid)
                 items[sid] = _item("skipped", _why(e))
@@ -317,7 +364,11 @@ def queue(ids, opts=None, log=print):
         _save(job)
     c = counts(job)
     log(f"queued {job['id']}: {summary(c)}")
-    if c["waiting"]:
+    for name in sorted({n for n in map(_needs, items.values()) if n}):
+        n = sum(1 for it in items.values() if _needs(it) == name)
+        log(f"  one-time setup: {n} key{'s wait' if n != 1 else ' waits'} for the {admin.CREDENTIALS[name]['title']}. Supply it "
+            f"in the Rotor app (or `rotor setup {name}`, which reads it from stdin); after that they are automatic")
+    if any(it["stage"] == "waiting" and not _needs(it) for it in items.values()):
         log("  click-through keys wait in the Rotor app (or `rotor inbox`); each is deployed once you've supplied them all, "
             "or when you press Deploy now")
     if c["ready"]:
@@ -420,9 +471,65 @@ def _newest_download(spec, since):
     return best[1] if best else None, folder
 
 
+def release(name):
+    """The admin credential `name` is stored now, so every key that waited for it is ready, like any automatic key.
+    Returns how many."""
+    n = 0
+    for jid, sid in _waiting_on(name):
+        def go(job, sid=sid):
+            item = job["items"][sid]
+            if _needs(item) != name:
+                return 0
+            item.update(stage="ready", message="", updated=now_z())
+            del item["kind"], item["needs"]
+            return 1
+        n += update(jid, go)
+    return n
+
+
+def supply(name, text):
+    """Take an admin credential (admin.setup checks it with the provider and stores it in Keychain), then start
+    deploying the queued keys that waited for it. Returns (reply, how many keys it freed)."""
+    reply = admin.setup(name, text)
+    n = release(name) if reply["ok"] else 0
+    if n:
+        _start_tick()
+    return reply, n
+
+
+def _submit_setup(name, text, latest_download):
+    waiting = _waiting_on(name)
+    if name not in admin.CREDENTIALS or not waiting:
+        raise RotorError("no such task (it may have been finished already)")
+    if latest_download:
+        return {"ok": False, "message": "this key is pasted, not downloaded"}
+    reply, n = supply(name, text)
+    if not reply["ok"]:
+        for jid, sid in waiting:
+            _note(jid, sid, reply["message"])
+        return reply
+    return {"ok": True, "message": f"Stored in Keychain. {n} key{'s' if n != 1 else ''} will now rotate with no clicks from you."}
+
+
+def _skip_setup(name):
+    waiting = _waiting_on(name)
+    if name not in admin.CREDENTIALS or not waiting:
+        raise RotorError("no such task (it may have been finished already)")
+    for jid, sid in waiting:
+        _settle(jid, sid, "skipped", f"skipped by you: it needs the one-time {admin.CREDENTIALS[name]['title']}")
+    for jid in dict.fromkeys(j for j, _ in waiting):
+        job = load(jid)
+        if job and not counts(job)["waiting"] and counts(job)["ready"]:
+            _start_tick()
+    return {"ok": True, "message": f"Skipped {len(waiting)} key{'s' if len(waiting) != 1 else ''}."}
+
+
 def submit(task_id, text=None, latest_download=False):
     """Take a click-through key from stdin text, or from the newest download, and check it exactly as the clipboard path
-    did: its shape, the provider's own check, and that it belongs to the same account as the key it replaces."""
+    did: its shape, the provider's own check, and that it belongs to the same account as the key it replaces. A setup
+    task takes an admin credential the same way."""
+    if _task_parts(task_id)[0] == SETUP:
+        return _submit_setup(_task_parts(task_id)[1], text, latest_download)
     jid, sid, job, item = _find(task_id, ("waiting",))
     kind = item.get("kind", "value")
     spec, prov = _provider(sid, job)
@@ -498,7 +605,7 @@ def _old_status(jid, sid, spec):
     """Does the old key still work (True), is it now refused (False), or can't rotor tell (None)?"""
     data = get_secret(jid, sid)
     old = data.get("old") if data else None
-    if not old or not spec or not spec.get("check"):
+    if not old or not _has_check(spec):
         return None
     try:
         return providers.make(sid, engine.resolve_config(spec), {"open": False}).check(old)
@@ -513,10 +620,12 @@ def _retired(jid, sid, item):
 def done(task_id):
     """The person says they deleted the old key; rotor believes it only once the provider refuses it (or, for a provider
     with no check, takes their word)."""
+    if _task_parts(task_id)[0] == SETUP:
+        raise RotorError("that is a one-time setup: paste the admin key, or skip it")
     jid, sid, job, item = _find(task_id, ("retire",))
     spec = engine.registry().get(sid, {})
     live = _old_status(jid, sid, spec)
-    if live is False or (live is None and not spec.get("check")):
+    if live is False or (live is None and not _has_check(spec)):
         _retired(jid, sid, item)
         return {"ok": True, "message": "The old key is refused now. All done." if live is False
                 else "Marked done. (There is no way to check this key from here.)"}
@@ -526,6 +635,8 @@ def done(task_id):
 
 
 def skip(task_id):
+    if _task_parts(task_id)[0] == SETUP:
+        return _skip_setup(_task_parts(task_id)[1])
     jid, sid, job, item = _find(task_id, ("waiting", "ready", "retire"))
     if item["stage"] == "retire":
         _settle(jid, sid, "kept", "you left the old key working; delete it at the provider when you can",
@@ -622,6 +733,11 @@ def _work(jid, log):
     job = load(jid)
     if job is None:
         return False
+    # A credential supplied since the last tick (in the app, or by `rotor setup`) frees the keys that waited for it.
+    for name in sorted({n for n in map(_needs, job["items"].values()) if n}):
+        if admin.have(name) and release(name):
+            log(f"{jid}: the {admin.CREDENTIALS[name]['title'] if name in admin.CREDENTIALS else name} is set up; its keys are automatic now")
+            worked = True
     reg = engine.registry() if any(i["stage"] == "retire" for i in job["items"].values()) else {}
     for sid in job["order"]:
         item = job["items"][sid]
@@ -680,7 +796,15 @@ def _apply(jid, log):
                 if reg[sid].get("confirm") and not opts["confirmed"]:
                     raise RotorError(f"{reg[sid]['confirm']} Queue it again with --confirmed once that's done")
                 p = engine.plan(sid, reg[sid], scanned, log, gh)
-                planned[sid] = (p, providers.make(sid, p["spec"], opts, log))
+                prov = providers.make(sid, p["spec"], opts, log)
+                need = prov.needs_setup()
+                if need:  # the admin credential was removed after this was queued: back to waiting for it
+                    closed.add(sid)
+                    update(jid, lambda job, sid=sid, need=need: job["items"][sid].update(
+                        stage="waiting", kind="setup", needs=need, message="", updated=now_z()))
+                    log(f"{jid}/{sid}: waiting for the one-time setup {need}")
+                    continue
+                planned[sid] = (p, prov)
             except Exception as e:
                 fail(sid, f"{_why(e)}; the old key is untouched")
         # An expiring provider goes last so its clock isn't running while the rest are still being created.
@@ -741,20 +865,29 @@ def _conclude(jid, c, log):
             msg = prov.retire(p["old"], c["new"])
             log(f"{jid}/{sid}: {msg}")
             _settle(jid, sid, "done", msg, event=engine.final_event(c, "rotated"))
+        except providers.RetireByHand as e:
+            _await_retire(jid, c, f"rotor left the old key for you: {e}", log)
         except Exception as e:
             why = f"deployed and verified, but retiring the old value failed ({type(e).__name__}); retire it by hand"
             _settle(jid, sid, "kept", why, event=engine.final_event(c, "rotated, old kept"))
     elif c["spec"].get("retire"):
-        try:
-            put_secret(jid, sid, {"old": p["old"]})  # replaces the new value; only the old one is needed from here
-        except Exception:
-            _settle(jid, sid, "kept", "deployed and verified, but the old key couldn't be kept to confirm its retirement; "
-                    "delete it at the provider yourself", event=engine.final_event(c, "rotated, old kept"))
-            return
-
-        def go(job):
-            job["items"][sid].update(stage="retire", message="", updated=now_z(), event=engine.final_event(c, "rotated"))
-        update(jid, go)
-        log(f"{jid}/{sid}: deployed and verified; waiting for you to delete the old key")
+        _await_retire(jid, c, "", log)
     else:
         _settle(jid, sid, "done", "deployed and verified", event=engine.final_event(c, "rotated"))
+
+
+def _await_retire(jid, c, message, log):
+    """Deployed and verified, and the old key is the person's to delete: keep it (to ask the provider whether it is
+    gone yet) and show a retire task. `message` says why, when an automatic provider would normally have done it."""
+    sid = c["sid"]
+    try:
+        put_secret(jid, sid, {"old": c["p"]["old"]})  # replaces the new value; only the old one is needed from here
+    except Exception:
+        _settle(jid, sid, "kept", "deployed and verified, but the old key couldn't be kept to confirm its retirement; "
+                "delete it at the provider yourself", event=engine.final_event(c, "rotated, old kept"))
+        return
+
+    def go(job):
+        job["items"][sid].update(stage="retire", message=clean(message)[:600], updated=now_z(), event=engine.final_event(c, "rotated"))
+    update(jid, go)
+    log(f"{jid}/{sid}: deployed and verified; waiting for you to delete the old key" + (f" ({clean(message)})" if message else ""))

@@ -1,5 +1,6 @@
 // RotorBar: a menu bar front for `rotor inbox`. It shows what rotor is waiting on (a key to paste, a file to
-// download, an old key to delete) and sends the user's answers back through the CLI. It never talks to a provider itself.
+// download, an old key to delete, a one-time admin key) and sends the user's answers back through the CLI. It never
+// talks to a provider itself.
 import SwiftUI
 import AppKit
 import UserNotifications
@@ -357,6 +358,11 @@ struct TaskCard: View {
             }
             switch task.kind {
             case "value": valueEntry
+            case "setup":
+                // An admin key, asked for once: the same secure box and the same stdin path as any pasted key
+                Label("One-time setup", systemImage: "gearshape")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                valueEntry
             case "download":
                 Button("I've downloaded it") { store.submitLatestDownload(task) }
                     .controlSize(.small).disabled(working)
@@ -379,7 +385,7 @@ struct TaskCard: View {
     private var valueEntry: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                SecureField("Paste the new key", text: $value).onSubmit(save)
+                SecureField(task.kind == "setup" ? "Paste the admin key" : "Paste the new key", text: $value).onSubmit(save)
                 // Cmd-V can be missing in a menu bar app with no Edit menu, so offer the clipboard directly
                 Button { value = NSPasteboard.general.string(forType: .string) ?? value } label: {
                     Image(systemName: "doc.on.clipboard")

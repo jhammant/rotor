@@ -4,13 +4,18 @@ Automatic providers use the provider's own API. `handoff` is for providers with 
 page, a person clicks Create and Copy, and rotor takes the value from the clipboard (or a downloaded file) and does
 everything else. Each handoff spec can name the API provider that would replace it (`upgrade:`).
 """
-import base64, glob, hmac, hashlib, json, os, re, secrets, stat, subprocess, time, urllib.parse
-from . import agent
+import base64, datetime, glob, hmac, hashlib, json, os, re, secrets, stat, subprocess, time, urllib.parse
+from . import admin, agent
 from .checks import CHECKS, IDENTITY, http
 
 
 class RotorError(Exception):
     pass
+
+
+class RetireByHand(RotorError):
+    """An automatic provider wouldn't delete the old value itself, and the message says why. The new value is already
+    deployed and verified, so a person retires the old one and rotor waits until the provider refuses it."""
 
 
 def pbpaste():
@@ -25,12 +30,19 @@ class Provider:
     fields = ("value",)
     automatic = True
     grace = None  # hours the old value keeps working once create() has run, for a provider that can't undo create()
+    admin = None  # the one-time admin credential (admin.py) this provider works through, if it needs one
+    default_check = None  # the check used when the registry entry names none
+    retire_url = retire_steps = None  # the page and steps for a person, should retire() have to leave the old key to them
 
     def __init__(self, sid, spec, opts=None, log=print):
         self.sid, self.spec, self.cfg, self.opts, self.log = sid, spec, spec.get("config", {}), opts or {}, log
 
+    def needs_setup(self):
+        """The name of the admin credential this provider needs and doesn't have yet, or None."""
+        return self.admin if self.admin and not admin.have(self.admin) else None
+
     def check(self, values):
-        name = self.spec.get("check")
+        name = self.spec.get("check") or self.default_check
         return CHECKS[name](values, self.cfg) if name else None
 
     def _identity_fn(self):
@@ -400,8 +412,217 @@ class ClerkWebhook(Provider):
         return "Svix stops signing with the old secret after 24 hours"
 
 
+class OpenAI(Provider):
+    """A project API key, made and deleted through OpenAI's Admin API (one-time setup: `rotor setup openai-admin`).
+    The new key belongs to a service account rotor creates in the old key's project. config: project (an OpenAI
+    project id); without it the project is found by matching the old key against each project's key list.
+
+    OpenAI lists keys only in redacted form, so "which key is this" always means: exactly one listed key has the same
+    start and the same ending. None, or more than one, and rotor stops or hands over to a person; it never guesses."""
+    admin = "openai-admin"
+    default_check = "openai"
+    retire_url = "https://platform.openai.com/api-keys"
+    retire_steps = "Open the old key's project, delete the old key on its API keys page, then press Done."
+    REDACTED = re.compile(r"([A-Za-z0-9_-]+?)(?:\.{3,}|\*{3,}|\u2026)([A-Za-z0-9_-]{4,})")  # e.g. sk-abc...wxyz
+    ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+    PAGES = 50  # of 100; a longer list is treated as unreadable rather than cut short
+    TRIES = 12  # 5 s apart: how long a new key may take to work, and a deleted one to stop
+
+    def _api(self, path, body=None, method=None):
+        try:
+            return admin.request(self.admin, path, body, method)
+        except admin.Missing:
+            raise RotorError("OpenAI keys rotate through an admin key that isn't set up yet: run `rotor setup openai-admin`, "
+                             "or queue this secret and supply the admin key in the Rotor app")
+
+    def _refusal(self, what, code, d):
+        """Why a call failed: the status and OpenAI's short error code. Never its message, which can quote a key."""
+        err = (d or {}).get("error")
+        word = err.get("code") if isinstance(err, dict) else None
+        word = f", {word}" if isinstance(word, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", word) else ""
+        why = f"OpenAI {what} ({code if code is not None else 'no answer'}{word})"
+        return why + ("; it refuses the stored admin key, so run `rotor setup openai-admin` again" if code == 401 else "")
+
+    def _id(self, value):
+        if not isinstance(value, str) or not self.ID.fullmatch(value):
+            raise RotorError("OpenAI returned (or the registry holds) an id rotor won't put in a URL")
+        return value
+
+    def _list(self, path, what):
+        """Every object of a paged list. Anything short of the whole list raises: a key that wasn't seen can't be ruled
+        out, so a partial list would turn "exactly one match" into a guess."""
+        out, after = [], None
+        for _ in range(self.PAGES):
+            sep = "&" if "?" in path else "?"
+            code, d = self._api(f"{path}{sep}limit=100" + (f"&after={urllib.parse.quote(after, safe='')}" if after else ""))
+            if code != 200 or not isinstance((d or {}).get("data"), list):
+                raise RotorError(self._refusal(f"wouldn't list {what}", code, d))
+            out += [o for o in d["data"] if isinstance(o, dict)]
+            if not d.get("has_more"):
+                return out
+            after = d.get("last_id") or (out[-1].get("id") if out else None)
+            if not isinstance(after, str) or not after:
+                break
+        raise RotorError(f"OpenAI's list of {what} never ended, so it can't be searched")
+
+    def _keys(self, project):
+        # owner_project_access=any: without it OpenAI may leave out working keys whose owner has since left the project
+        return self._list(f"/organization/projects/{self._id(project)}/api_keys?owner_project_access=any", "the project's API keys")
+
+    @classmethod
+    def looks_like(cls, redacted, value):
+        """Is `redacted` (as OpenAI lists a key: its start, a mask, its last 4 or more characters) this key?"""
+        m = cls.REDACTED.fullmatch(redacted) if isinstance(redacted, str) else None
+        return bool(m) and len(value) > len(m[1]) + len(m[2]) and value.startswith(m[1]) and value.endswith(m[2])
+
+    def _matching(self, keys, value):
+        return [k for k in keys if self.looks_like(k.get("redacted_value"), value)]
+
+    def _holders(self, value):
+        """[project id] once for every listed key, in any active project, that looks like `value`."""
+        projects = self._list("/organization/projects", "projects")
+        return [self._id(p.get("id")) for p in projects for _ in self._matching(self._keys(p.get("id")), value)]
+
+    def _project(self, old):
+        """The project the new key must be made in: config.project, else the one project holding the old key. A pinned
+        project is still compared with where the old key really is, so a wrong pin can't move a key between projects."""
+        if getattr(self, "_proj", None):
+            return self._proj
+        pinned, value = self.cfg.get("project"), old["value"]
+        if pinned:
+            pinned = self._id(str(pinned))
+            if not self._matching(self._keys(pinned), value):
+                elsewhere = sorted(set(self._holders(value)) - {pinned})
+                if elsewhere:
+                    raise RotorError(f"the registry's config.project is {pinned}, but the current key is in another project "
+                                     f"({', '.join(elsewhere)}); nothing was created. Correct config.project")
+            self._proj = pinned
+            return pinned
+        holders = self._holders(value)
+        if not holders:
+            raise RotorError("no key in any OpenAI project looks like the current one (it may already be deleted, or be a "
+                             "legacy key that belongs to no project), so rotor can't tell where the new key goes. Set "
+                             "config.project on this registry entry")
+        if len(holders) > 1:
+            raise RotorError(f"{len(holders)} OpenAI keys in {len(set(holders))} project(s) look like the current one, so "
+                             "rotor won't guess which it is. Set config.project on this registry entry")
+        self._proj = holders[0]
+        return self._proj
+
+    def _drop(self, made):
+        """Delete a service account rotor made, and with it its key: (deleted?, why not). Deleted only if OpenAI says so."""
+        try:
+            code, d = self._api(f"/organization/projects/{self._id(made.get('project'))}/service_accounts/"
+                                f"{self._id(made.get('service_account'))}", method="DELETE")
+        except RotorError:
+            return False, "the admin key or an id was missing"
+        return (True, "") if code == 200 and (d or {}).get("deleted") is True else (False, self._refusal("wouldn't delete it", code, d))
+
+    def create(self, old):
+        from . import engine  # imported here: engine imports this module
+        project, self._made = self._project(old), None
+        name = f"rotor-{self.sid}-{datetime.datetime.now(datetime.timezone.utc):%Y%m%d}"
+        code, d = self._api(f"/organization/projects/{project}/service_accounts", {"name": name}, "POST")
+        d = d or {}
+        key = d.get("api_key") if isinstance(d.get("api_key"), dict) else {}
+        value = key.get("value")
+        if code in (200, 201) and isinstance(d.get("id"), str):
+            self._made = {"provider": "openai", "project": project, "service_account": d["id"], "name": name}
+        if not self._made or not isinstance(value, str) or not value:
+            left = self.discard(None)
+            raise RotorError(self._refusal("didn't return a new key for a new service account", code, d)
+                             + (f"; {left}" if left else "; the old key is untouched"))
+        # What rotor made, by fingerprint and ids (never the value), so the rotation after this one can delete it.
+        self._made.update(key_id=key.get("id") if isinstance(key.get("id"), str) else None,
+                          key_name=str(key.get("name") or "")[:80], fp=agent.fingerprint(value))
+        engine.log_event({"secret": self.sid, "result": "created", "made": self._made})
+        new = {"value": value}
+        for _ in range(self.TRIES):  # a brand-new key can take a few seconds to be accepted
+            if self.check(new) is not False:
+                return new
+            time.sleep(5)
+        raise RotorError(f"OpenAI created the key but it never started working; {self.discard(new)}")
+
+    def discard(self, new):
+        made = getattr(self, "_made", None)
+        if not made:
+            return None
+        ok, why = self._drop(made)
+        if ok:
+            self._made = None
+            return f"deleted the unused service account {made['name']}; the old key is untouched"
+        return (f"couldn't delete the unused service account {made['name']} ({why}); delete it in project "
+                f"{made['project']} at {self.retire_url}. The old key is untouched")
+
+    def account_problem(self, old, new, anchor=None):
+        """OpenAI's same-account rule is the project: the new key must be listed, as the key create() was handed, in
+        the old key's project. "Can't tell" is a refusal here too."""
+        made = getattr(self, "_made", None) or {}
+        try:
+            project = self._project(old)
+            for _ in range(3):  # the key list can trail a new key by a moment
+                hits = self._matching(self._keys(project), new["value"])
+                if hits:
+                    break
+                time.sleep(3)
+        except RotorError as e:
+            return f"its project couldn't be confirmed ({e})"
+        same_key = not made.get("key_id") or hits[0].get("id") == made["key_id"] if hits else False
+        if len(hits) == 1 and made.get("project") == project and same_key:
+            return None
+        return "OpenAI doesn't list it, once, in the old key's project"
+
+    def _made_by_rotor(self, old):
+        """The log's record of the service account rotor made for this exact value, if it did."""
+        from . import engine
+        fp = agent.fingerprint(old["value"])
+        for e in reversed(engine.history()):
+            m = e.get("made")
+            if isinstance(m, dict) and m.get("provider") == "openai" and m.get("fp") == fp:
+                return m
+        return None
+
+    def _delete_old(self, old):
+        project = self._project(old)
+        keys = self._keys(project)
+        made = self._made_by_rotor(old)
+        if made and made.get("project") == project:
+            owned = [k for k in keys if ((k.get("owner") or {}).get("service_account") or {}).get("id") == made.get("service_account")]
+            # Only if the account still holds just this key: one a person has since added to it isn't rotor's to delete.
+            if len(owned) == 1 and self.looks_like(owned[0].get("redacted_value"), old["value"]):
+                ok, why = self._drop(made)
+                if not ok:
+                    raise RetireByHand(f"the old key's service account {made.get('name')} is still there ({why})")
+                return f"deleted the old key's service account {made.get('name')}"
+        hits = self._matching(keys, old["value"])
+        if len(hits) != 1:
+            raise RetireByHand(("no key" if not hits else f"{len(hits)} keys") + f" in project {project} "
+                               + ("looks" if not hits else "look") + " like the old one, so rotor deleted nothing rather than guess")
+        code, d = self._api(f"/organization/projects/{project}/api_keys/{self._id(hits[0].get('id'))}", method="DELETE")
+        if code != 200 or (d or {}).get("deleted") is not True:
+            raise RetireByHand(self._refusal("wouldn't delete the old key", code, d))
+        label = re.sub(r"[^A-Za-z0-9 _.@-]", "?", str(hits[0].get("name") or hits[0]["id"]))[:60]
+        return f"deleted the old key ({label})"
+
+    def retire(self, old, new):
+        """Delete the old key: the whole service account if rotor made it, else the one key that matches it. Anything
+        unsure (no match, several, an API error) deletes nothing and raises RetireByHand with the reason. A deletion
+        only counts once OpenAI refuses the old key."""
+        try:
+            what = self._delete_old(old)
+        except RetireByHand:
+            raise
+        except RotorError as e:
+            raise RetireByHand(str(e))
+        for _ in range(self.TRIES):
+            if self.check(old) is False:
+                return f"{what}; OpenAI refuses the old key now"
+            time.sleep(5)
+        raise RetireByHand(f"rotor {what}, but OpenAI hasn't started refusing the old key yet")
+
+
 PROVIDERS = {"random": Random, "handoff": Handoff, "aws_access_key": AwsAccessKey, "aws_ses_smtp": AwsSesSmtp,
-             "twilio": Twilio, "clerk": Clerk, "clerk_webhook": ClerkWebhook}
+             "twilio": Twilio, "clerk": Clerk, "clerk_webhook": ClerkWebhook, "openai": OpenAI}
 
 
 def make(sid, spec, opts=None, log=print):

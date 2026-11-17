@@ -37,17 +37,26 @@ secrets:
     source: railway:shop/web/production:CLERK_SECRET_KEY
     config: {app: app_XXXXXXXXXXXXXXXXXXXXXXXXXXX, instance: production, grace_hours: 2}
 
-  # A provider with no key API: rotor queues a task for you (Rotor app or `rotor inbox`), then does the rest.
+  # OpenAI: automatic through OpenAI's Admin API after a one-time setup (`rotor setup openai-admin`, or the setup
+  # task in the Rotor app; the admin key is kept only in Keychain). The new key is a service account's, made in the
+  # old key's project, and the old key is deleted once the new one is verified.
   openai:
-    provider: handoff
+    provider: openai
     title: OpenAI (shop)
-    check: openai
-    prefix: sk-
     source: railway:shop/web/production:OPENAI_API_KEY
-    url: https://platform.openai.com/api-keys
-    steps: Create a new secret key in the same project and paste it into Rotor.
-    retire: Revoke the old key on the same page.
+    # config: {project: proj_XXXXXXXXXXXXXXXXXXXXXXXX}   # only needed if rotor can't tell which project holds the key
     leaked: true
+
+  # A provider with no key API: rotor queues a task for you (Rotor app or `rotor inbox`), then does the rest.
+  stripe:
+    provider: handoff
+    title: Stripe (shop)
+    check: stripe
+    prefix: sk_live_
+    source: railway:shop/web/production:STRIPE_SECRET_KEY
+    url: https://dashboard.stripe.com/apikeys
+    steps: Create a new secret key, copy it and paste it into Rotor.
+    retire: Delete the old key on the same page.
 
   # A Discord webhook: same flow; the new webhook must be in the same channel as the old one.
   discord-alerts:

@@ -6,9 +6,9 @@
       "created": "2026-11-12T15:00:00Z",
       "reason": "Railway breach follow-up",
       "status": "waiting for you",
-      "counts": {"waiting": 3, "ready": 2, "applying": 0, "retire": 0, "done": 0, "kept": 0, "skipped": 0, "failed": 0},
+      "counts": {"waiting": 4, "ready": 2, "applying": 0, "retire": 0, "done": 0, "kept": 0, "skipped": 0, "failed": 0},
       "can_apply": true,
-      "summary": "3 keys need you, 2 ready to deploy"
+      "summary": "4 keys need you, 2 ready to deploy"
     },
     {
       "id": "j-20261110T090000Z-cd34",
@@ -21,6 +21,17 @@
     }
   ],
   "tasks": [
+    {
+      "id": "setup/openai-admin",
+      "job": "j-20261112T150000Z-ab12",
+      "secret": "openai-admin",
+      "kind": "setup",
+      "title": "One-time: OpenAI admin key",
+      "url": "https://platform.openai.com/settings/organization/admin-keys",
+      "steps": "Organization settings > Admin keys > Create new admin key (you must be an organization owner). It needs to manage project service accounts and API keys. Copy it and paste it here; rotor keeps it only in your Keychain. After that rotor rotates openai with no clicks, now and every time.",
+      "prefix": "sk-admin-",
+      "message": ""
+    },
     {
       "id": "j-20261112T150000Z-ab12/elevenlabs-api-key",
       "job": "j-20261112T150000Z-ab12",
