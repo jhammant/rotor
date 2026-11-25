@@ -9,3 +9,6 @@ config.yaml
 *.egg-info/
 build/
 dist/
+# session files from closecode, never public
+STATE.md
+.sessions/
