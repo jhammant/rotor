@@ -30,6 +30,8 @@ class SittingBase(JobsBase):
         self.config = os.path.join(self.dir, "config.yaml")
         self.sitting = {"checks": {"app": {"url": "https://app.example.invalid/health", "contains": "fine"}},
                         "order": [{"id": "sec-h", "check": "app"}, {"id": "sec-a", "check": "app"}], "needs_decision": ["sec-i"]}
+        self.edit("sec-a", check="fakekey")  # so rotor can ask whether the old one is dead; it is, unless a test revives it
+        self.live.add("new-sec-a-123456789")
         self.audit = os.path.join(self.state, "audit-latest.txt")
         os.makedirs(self.state)
         put(self.audit, AUDIT)
@@ -42,6 +44,12 @@ class SittingBase(JobsBase):
             p.start()
             self.addCleanup(p.stop)
         self.tty = tty
+
+    def edit(self, sid, **fields):
+        """Change a registry entry; None removes a field."""
+        reg = yaml.safe_load(get(self.reg))
+        reg["secrets"][sid].update(fields)
+        put(self.reg, yaml.safe_dump({"secrets": {s: {k: v for k, v in e.items() if v} for s, e in reg["secrets"].items()}}))
 
     def http(self, url, headers=None, **kw):
         self.pages.append(url)
@@ -213,7 +221,7 @@ class Run(SittingBase):
         self.answers = ["y", "", self.delete_old, ""]  # saying so isn't enough while the provider still accepts it
         out, end = self.rotor("sitting")
         self.assertIsNone(end, out)
-        self.assertIn("the leaked key still works", out)
+        self.assertIn("the provider still accepts the leaked key", out)
         self.assertEqual(len([j for j in jobs.all_jobs() if "sec-h" in j["items"]]), 1, "the good new key wasn't replaced")
 
     def test_a_key_queued_with_others_is_not_taken_over(self):
@@ -281,6 +289,32 @@ class Run(SittingBase):
         self.assertIn("Nothing was changed", end)
         self.assertEqual((self.prompts, self.value("KEY_H")), ([], OLD_H))
 
+    def test_a_ready_job_is_held_to_the_same_checks_as_a_new_key(self):
+        self.sitting["order"] = [{"id": "sec-a", "check": "app", "hours": "21:00-07:00"}]
+        with contextlib.redirect_stdout(io.StringIO()):
+            jobs.queue(["sec-a"])
+        with mock.patch.object(sitting, "_open_now", return_value=False):
+            out, end = self.rotor("sitting")
+        self.assertIsNone(end, out)
+        self.assertIn("left for later", out)
+        self.assertIn("rotor inbox skip", out)
+        self.down = [1]
+        with mock.patch.object(sitting, "_open_now", return_value=True):
+            _, end = self.rotor("sitting")
+        self.assertIn("failed before anything changes", end)
+        self.assertEqual((EVENTS, self.value("KEY_A")), ([], "old-a-0000000000"))
+
+    def test_finishing_by_hand_checks_the_app_before_the_old_key_goes(self):
+        self.answers = ["", NEW_H]
+        with mock.patch.object(places, "verify", return_value={"local:x": False}):
+            self.rotor("sitting")
+        self.down = [2, 3, 4]
+        self.answers = ["y", self.delete_old]
+        out, end = self.rotor("sitting")
+        self.assertIn("the check app failed on the new key", end)
+        self.assertEqual(len(self.prompts), 1, "nobody is asked to delete the old key")
+        self.assertIn(OLD_H, self.live)
+
     def test_an_unfinished_key_comes_first_whatever_a_newer_audit_says(self):
         self.sitting["order"].reverse()
         self.answers = ["", "", NEW_H]
@@ -308,9 +342,13 @@ class Run(SittingBase):
 
     def test_without_a_check_the_person_has_to_say_the_app_works(self):
         self.sitting["order"] = ["sec-a"]
-        self.answers = ["", ""]
+        self.answers = [""]
         _, end = self.rotor("sitting")
-        self.assertIn("isn't confirmed working", end)
+        self.assertIn("isn't confirmed working before anything changes", end)
+        self.assertEqual(jobs.all_jobs(), [], "asked before the change, not only after it")
+        self.answers = ["y", "", ""]
+        _, end = self.rotor("sitting")
+        self.assertIn("isn't confirmed working after the change", end)
         self.answers = ["y"]
         self.assertIn("sec-a is done", self.rotor("sitting")[0])
         self.assertEqual(EVENTS.count(("create", "sec-a")), 1)
@@ -324,11 +362,6 @@ class Run(SittingBase):
 class LeakedValueIsDead(SittingBase):
     """A key is never done while the leaked value may still work."""
 
-    def edit(self, sid, **fields):
-        reg = yaml.safe_load(get(self.reg))
-        reg["secrets"][sid].update(fields)
-        put(self.reg, yaml.safe_dump({"secrets": {s: {k: v for k, v in e.items() if v} for s, e in reg["secrets"].items()}}))
-
     def held(self, sid="sec-h"):
         return jobs.get_secret(sitting.HELD, sid)
 
@@ -338,7 +371,7 @@ class LeakedValueIsDead(SittingBase):
         self.answers = ["", NEW_H, ""]  # Enter, but the old key was never deleted; then Ctrl-C
         out, end = self.rotor("sitting")
         self.assertEqual(end, "rotor: stopped")
-        self.assertIn("the leaked key still works", out)
+        self.assertIn("the provider still accepts the leaked key", out)
         self.assertIn("0 done in this sitting, 1 left", out)
         self.assertNotIn("take leaked: true off", out)
         self.assertIsNotNone(self.held())
@@ -365,25 +398,52 @@ class LeakedValueIsDead(SittingBase):
         self.edit("sec-h", retire=None)
         self.sitting["order"] = [{"id": "sec-h", "check": "app"}]
         self.answers = ["", NEW_H, "y"]
-        with mock.patch.object(jobs, "_old_status", return_value=None):
+        with mock.patch.dict(providers.CHECKS, {"fakekey": lambda v, c: None if v["value"] == OLD_H else True}):
             out, end = self.rotor("sitting")
-        self.assertIn("the provider didn't answer", out)
+        self.assertIn("didn't give a clear answer", out)
         self.assertEqual(end, "rotor: stopped")
 
     def test_an_automatic_key_that_was_not_really_retired_is_not_done(self):
-        self.edit("sec-a", check="fakekey")
-        self.live |= {"old-a-0000000000", "new-sec-a-123456789"}
+        self.live.add("old-a-0000000000")
         self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
         self.answers = [""]
         out, end = self.rotor("sitting")
-        self.assertIn("the leaked key still works", out)
+        self.assertIn("the provider still accepts the leaked key", out)
         self.assertEqual(end, "rotor: stopped")
         self.live.discard("old-a-0000000000")
         self.assertIn("sec-a is done", self.rotor("sitting")[0])
 
+    def test_cannot_tell_is_not_dead_for_an_automatic_key_either(self):
+        self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
+        for check, asked in ((lambda v, c: None if v["value"].startswith("old") else True, "didn't give a clear answer"), (None, "rotor can't ask")):
+            with self.subTest(asked):
+                self.edit("sec-a", check="fakekey" if check else None)
+                self.answers = [""] if not jobs.all_jobs() else []
+                with mock.patch.dict(providers.CHECKS, {"fakekey": check} if check else {}):
+                    out, end = self.rotor("sitting")
+                self.assertIn(asked, out + "".join(self.prompts))
+                self.assertEqual(end, "rotor: stopped")
+                self.assertNotIn("sec-a is done", out)
+                self.assertIsNotNone(self.held("sec-a"))
+        self.answers = ["y"]
+        self.assertIn("sec-a is done", self.rotor("sitting")[0])
+
+    def test_an_app_secret_has_no_provider_to_ask(self):
+        self.edit("sec-a", provider="random", check=None)
+        self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
+        self.answers = [""]
+        self.assertIn("sec-a is done", self.rotor("sitting")[0])
+
+    def test_a_provider_with_its_own_check_is_asked_without_one_in_the_registry(self):
+        self.edit("sec-a", provider="aws_ses_smtp", check=None)
+        sitting._hold("sec-a", {"id": "x", "password": "y"})
+        with mock.patch.dict(providers.CHECKS, {"ses_smtp": lambda v, c: False}):
+            self.assertTrue(sitting._seen_dead("sec-a", {"message": "old key switched off"}))
+        with mock.patch.dict(providers.CHECKS, {"ses_smtp": lambda v, c: None}):
+            self.assertFalse(sitting._seen_dead("sec-a", {"message": "old key switched off"}))
+
     def test_an_automatic_key_with_a_grace_period_may_outlive_the_sitting(self):
-        self.edit("sec-a", check="fakekey")
-        self.live |= {"old-a-0000000000", "new-sec-a-123456789"}
+        self.live.add("old-a-0000000000")
         self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
         self.answers = [""]
         with mock.patch.object(providers.PROVIDERS["fake"], "grace", 2):

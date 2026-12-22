@@ -272,6 +272,12 @@ def _in_hours(step):
         raise _Later
 
 
+def _before(step, log):
+    """What has to be true before a key is changed, whether it is new to the sitting or picked up from an earlier one."""
+    _in_hours(step)
+    _check(step, "before anything changes", "Nothing was changed; get the app working first", tries=1, log=log)
+
+
 def _supply(jid, step, item, log):
     """Show what to click and take the new value at the hidden prompt until rotor accepts it. Accepting it starts the
     deploy, so the hours are looked at again then: a prompt can be left open all night."""
@@ -303,32 +309,61 @@ def _wait(jid, sid, log):
         time.sleep(3)
 
 
-def _still_works(sid, spec, tries=3):
-    """Is the leaked value of an automatic key still accepted, though rotor has retired it? A provider can need a moment;
-    one with a grace period is meant to accept it for a while, and says so in its message."""
-    if providers.make(sid, engine.resolve_config(spec), {"open": False}).grace:
-        return False
+def _provider(sid):
+    try:
+        return providers.make(sid, engine.resolve_config(engine.registry()[sid]), {"open": False})
+    except Exception as e:
+        raise RotorError(f"{sid}: couldn't read its settings ({type(e).__name__}). {CARRY_ON}")
+
+
+def _own_secret(prov):
+    """The app's own secret (random): no provider holds the old one, so it is dead once every copy is replaced."""
+    return type(prov).retire is providers.Provider.retire
+
+
+def _can_ask(sid):
+    """Can rotor ask the provider about the leaked value? It needs a check (named, or the provider's own) and the value."""
+    prov = _provider(sid)
+    own = prov.default_check or type(prov).check is not providers.Provider.check
+    return bool(prov.spec.get("check") or own) and jobs.get_secret(HELD, sid) is not None
+
+
+def _refused(sid, tries=1):
+    """True only when the provider says no to the leaked value. "It still works" and "can't tell" are both False: neither
+    is a reason to call a key done. A provider can need a moment after a key is switched off, hence the tries."""
     for left in reversed(range(tries)):
-        if not jobs._old_status(HELD, sid, spec):
-            return False
+        try:
+            live = _provider(sid).check(jobs.get_secret(HELD, sid)["old"])
+        except Exception:
+            live = None
+        if live is False:
+            return True
         if left:
             time.sleep(10)
-    return True
+    return False
+
+
+def _seen_dead(sid, item):
+    """For a job that ended as done: is the leaked value known to be dead, or does someone still have to make sure?"""
+    prov = _provider(sid)
+    if prov.automatic and (prov.grace or _own_secret(prov)):
+        return True  # it expires on a clock the provider has already started, or there is nothing left that accepts it
+    if _can_ask(sid):
+        return _refused(sid, tries=3 if prov.automatic else 1)
+    return item["message"] == GONE  # a person has just said so, or the job itself saw it refused
 
 
 def _confirm_dead(sid, log):
     """Don't go on until the leaked value is dead. The provider's answer counts where rotor can ask; a person's word
     only where it can't."""
     spec = engine.registry()[sid]
-    where = f" at {spec['url']}" if spec.get("url") else " at the provider"
-    can_ask = jobs._has_check(spec) and jobs.get_secret(HELD, sid) is not None
-    while can_ask:
-        live = jobs._old_status(HELD, sid, spec)
-        if live is False:
+    where = f" at {spec['url']}" if spec.get("url") else " in the app itself" if _own_secret(_provider(sid)) else " at the provider"
+    while _can_ask(sid):
+        if _refused(sid):
             log("  the provider refuses the leaked key now")
             return
-        log(f"  the leaked key still works. Retire it{where}: {spec.get('retire', 'delete it, or wait for it to expire.')}" if live
-            else "  couldn't tell whether the leaked key is dead (the provider didn't answer)")
+        log(f"  the provider still accepts the leaked key, or didn't give a clear answer. Retire it{where}: "
+            + spec.get("retire", "delete it, or wait for it to expire."))
         _ask("  Press Enter to ask the provider again (Ctrl-C to leave it for later): ")
     if not _yes(f"rotor can't ask the provider about the leaked key. Have you made sure{where} that it no longer works?"):
         raise RotorError(f"{sid} isn't finished: the leaked key may still work. {CARRY_ON}")
@@ -343,6 +378,7 @@ def _by_hand(step, why, log):
         + (f" at {spec['url']}" if spec.get("url") else "") + f": {spec.get('retire', 'delete the old key at the provider.')}")
     if not _yes("Does every copy hold the new value?"):
         raise RotorError(f"{sid} isn't finished. {CARRY_ON}")
+    _check(step, "on the new key", f"Don't delete the old key yet. Fix the app first. {CARRY_ON}", log=log)
     _confirm_dead(sid, log)
     _check(step, "with the old key gone", CARRY_ON, log=log)
 
@@ -363,10 +399,14 @@ def replace(step, log=print):
             _hold(sid, old)
             seen = {**seen, "old": _fingerprint(old)}
         _remember(sid, **{**seen, "job": jid})
-        if stage == "waiting":
-            _in_hours(step)
-            if step["check"]:
-                _check(step, "before anything changes", "Nothing was changed; get the app working first", tries=1, log=log)
+        if stage in ("waiting", "ready"):
+            try:
+                _before(step, log)
+            except (_Later, RotorError):
+                if stage == "ready":
+                    log(f"  {jid} was already queued, so the Rotor app or a scheduled `rotor tick` can still deploy it; "
+                        f"`rotor inbox skip {jid}/{sid}` stops that")
+                raise
     else:
         last = ((jobs.load(seen["job"]) if seen.get("job") else None) or {"items": {}})["items"].get(sid, {})
         if last.get("stage") == "done":
@@ -377,9 +417,7 @@ def replace(step, log=print):
             if seen.get("old", now) != now or (last.get("stage") == "kept" and not seen.get("old")):
                 _by_hand(step, last.get("message", ""), log)
                 return
-            _in_hours(step)
-            if step["check"]:
-                _check(step, "before anything changes", "Nothing was changed; get the app working first", tries=1, log=log)
+            _before(step, log)
             _ask("  Press Enter to start this key (Ctrl-C to stop here): ")
             _in_hours(step)
             _hold(sid, old)
@@ -405,15 +443,10 @@ def replace(step, log=print):
                 if jobs.load(jid)["items"][sid]["stage"] == "retire":  # a tick may have noticed it already
                     log(f"  {clean(jobs.done(f'{jid}/{sid}')['message'])}")
         elif stage == "done":
-            spec = engine.registry()[sid]
             if item["message"] != GONE:  # otherwise the retire step has just said how it ended
                 log(f"  {clean(item['message'])}")
             _check(step, "after the change", f"Fix the app first. {CARRY_ON}", log=log)
-            if spec.get("provider") == "handoff":  # without retire: steps the job ends with nobody having looked at the old key
-                alive = item["message"] != GONE or jobs._old_status(HELD, sid, spec)
-            else:
-                alive = _still_works(sid, spec)
-            if alive:
+            if not _seen_dead(sid, item):
                 _confirm_dead(sid, log)
                 _check(step, "with the old key gone", f"Fix the app first. {CARRY_ON}", log=log)
             return

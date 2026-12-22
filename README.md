@@ -106,7 +106,8 @@ For each key it:
 3. deploys it and runs the check again, before you delete the old key;
 4. tells you how to delete the old key, asks the provider whether it's really gone, and runs the check once more.
 
-A key counts as done only when the leaked value is dead. Where rotor has no way to ask the provider, it asks you.
+A key counts as done only when the leaked value is dead. Where rotor has no way to ask the provider, it asks you. The
+exception is a provider with a grace period (Clerk): the old key expires by itself, and rotor prints when.
 
 A failed check stops the sitting. Run it again to carry on: finished keys are skipped, and a half-done key comes first
 and continues from where it stood, even if a newer audit no longer lists it. If a finished key leaks again later, remove
