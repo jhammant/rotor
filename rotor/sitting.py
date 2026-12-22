@@ -7,11 +7,15 @@ check runs again once the old key is gone. The first failure stops the sitting.
 A key is only ever started if `sitting: order:` in config.yaml names it. Entries under needs_decision, or with a
 confirm: condition in the registry, are listed and never started.
 
-Progress is in <state>/sitting.json: job ids, times and short fingerprints, never values.
+A key is done only once the leaked value is known to be dead: the provider refuses it, or, where rotor has no way to
+ask, a person says so. Until then the next sitting takes it first, whatever a newer audit says.
+
+Progress is in <state>/sitting.json: job ids, times and short fingerprints, never values. The leaked value itself is kept
+in Keychain (rotor/pending/sitting/<secret>) while its key is unfinished, to ask the provider about it.
 """
 import datetime, getpass, json, os, re, sys, time
 import yaml
-from . import agent, checks, config, engine, jobs, places
+from . import agent, checks, config, engine, jobs, places, providers
 from .places import clean
 from .providers import RotorError
 
@@ -19,7 +23,13 @@ LEAKED = re.compile(r"^  (\S+): leaked value (?:still works|has no live check): 
 UNKNOWN = re.compile(r"^  unregistered Railway secret: (\S+) on (.+?) \(register it")
 HOURS = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)")
 CARRY_ON = "Run `rotor sitting` again to carry on from here"
+HELD = "sitting"  # where a job id would be in the leaked value's Keychain name; job ids all start "j-"
+GONE = "the old key is gone"  # jobs.py's message on a job that saw the old key retired
 TICK_EVERY = 60  # while waiting for a deploy: start a tick this often, in case the last one lost the lock or died
+
+
+class _Later(Exception):
+    """This key's hours have closed; the sitting goes on to the next one."""
 
 
 # ---- the audit, the settings and what is already done ------------------------------------------------------
@@ -101,20 +111,26 @@ def _remember(sid, **what):
 
 
 def plan(audit=None):
-    """What a sitting would do: {"when", "todo": [order entries], "done": {id: time}, "decide": {id: why}, "unplaced": [ids]}."""
+    """What a sitting would do: {"when", "todo": [order entries], "done": {id: time}, "decide": {id: why}, "unplaced": [ids],
+    "unfinished": [ids]}. A key an earlier sitting started and didn't finish comes first, even if the audit no longer calls
+    it leaked: its new value may be the one that is refused now."""
     lines, when = _audit(audit)
     leaked = [m[1] for m in map(LEAKED.match, lines) if m]
     cfg, reg, progress = settings(), engine.registry(), _progress()
+    unfinished = [sid for sid, seen in progress.items() if not seen.get("done")]
     done = {sid: progress[sid]["done"] for sid in leaked if progress.get(sid, {}).get("done")}
+    listed = unfinished + [sid for sid in leaked if sid not in unfinished]
     decide = {}
-    for sid in leaked:
+    for sid in listed:
         confirm = reg.get(sid, {}).get("confirm")
         if sid not in done and (confirm or sid in cfg["needs_decision"]):
             decide[sid] = str(confirm or "listed under needs_decision in config.yaml")
     todo = [{**s, "check_name": s.get("check"), "check": cfg["checks"].get(s.get("check"))} for s in cfg["order"]
-            if s["id"] in leaked and s["id"] not in done and s["id"] not in decide]
+            if s["id"] in listed and s["id"] not in done and s["id"] not in decide]
+    todo.sort(key=lambda s: s["id"] not in unfinished)
     placed = {s["id"] for s in todo} | set(done) | set(decide)
-    return {"when": when, "todo": todo, "done": done, "decide": decide, "unplaced": [s for s in leaked if s not in placed]}
+    return {"when": when, "todo": todo, "done": done, "decide": decide, "unfinished": unfinished,
+            "unplaced": [s for s in listed if s not in placed]}
 
 
 def _name(sid):
@@ -123,22 +139,24 @@ def _name(sid):
 
 
 def show(p, log=print):
+    def started(sid):
+        return " [started, not finished]" if sid in p["unfinished"] else ""
     log(f"from the audit of {p['when']:%Y-%m-%d %H:%M}: {len(p['todo'])} to replace, {len(p['done'])} already done")
     for n, s in enumerate(p["todo"], 1):
-        log(f"{n:3}. {_name(s['id'])}")
+        log(f"{n:3}. {_name(s['id'])}{started(s['id'])}")
         log(f"       check: {_describe(s)}" + (f"; only {s['hours']}" if s.get("hours") else ""))
     if p["done"]:
-        log("already done:")
+        log(f"already done (if one has leaked again since, remove it from {_progress_file()}):")
         for sid, when in p["done"].items():
             log(f"  {sid}: {when}")
     if p["decide"]:
         log("needs a decision (a sitting never starts these):")
         for sid, why in p["decide"].items():
-            log(f"  {sid}: {why}")
+            log(f"  {sid}: {why}{started(sid)}")
     if p["unplaced"]:
         log("not in the order yet (a sitting never starts these; add each to order: or needs_decision: in config.yaml):")
         for sid in p["unplaced"]:
-            log(f"  {sid}")
+            log(f"  {sid}{started(sid)}")
 
 
 # ---- one key ------------------------------------------------------------------------------------------------
@@ -179,15 +197,28 @@ def _check(step, when, advice, tries=3, log=print):
     raise RotorError(f"{step['id']}: the check {step['check_name']} failed {when}: {step['check']['url']} {saw}. {advice}")
 
 
-def _fingerprint(sid):
-    """Short fingerprint of the value in use now, to tell whether it is still the leaked one."""
+def _current(sid):
+    """The value in use now, by field."""
     try:
-        values = [places.read(pl) for pl in engine.sources(engine.registry()[sid]).values()]
+        values = {f: places.read(pl) for f, pl in engine.sources(engine.registry()[sid]).items()}
     except Exception as e:
         raise RotorError(f"{sid}: couldn't read the current value ({type(e).__name__}); nothing was changed")
-    if not all(values):
+    if not all(values.values()):
         raise RotorError(f"{sid}: there is no current value at its source; nothing was changed")
-    return "+".join(engine.short(agent.fingerprint(v)) for v in values)
+    return values
+
+
+def _fingerprint(values):
+    """Short fingerprint, to tell whether the value in use is still the leaked one."""
+    return "+".join(engine.short(agent.fingerprint(v)) for v in values.values())
+
+
+def _hold(sid, values):
+    """Keep the leaked value until it is known to be dead (run() drops it then)."""
+    try:
+        jobs.put_secret(HELD, sid, {"old": values})
+    except Exception as e:
+        raise RotorError(f"{sid}: couldn't keep the leaked value in Keychain to check it later ({type(e).__name__}); nothing was changed")
 
 
 def _adopt(sid):
@@ -236,16 +267,25 @@ def _task(jid, sid, item):
     return task
 
 
-def _supply(jid, sid, item, log):
-    """Show what to click and take the new value at the hidden prompt until rotor accepts it."""
+def _in_hours(step):
+    if not _open_now(step.get("hours")):
+        raise _Later
+
+
+def _supply(jid, step, item, log):
+    """Show what to click and take the new value at the hidden prompt until rotor accepts it. Accepting it starts the
+    deploy, so the hours are looked at again then: a prompt can be left open all night."""
+    sid = step["id"]
+    _in_hours(step)
     task = _task(jid, sid, item)
     log(f"  page: {task['url']}\n  do this: {task['steps']}")
     while True:
-        if task["kind"] == "download":
-            _ask("  Press Enter once the file has downloaded: ")
-            reply = jobs.submit(task["id"], latest_download=True)
-        else:
-            reply = jobs.submit(task["id"], _ask("  Paste it here (it isn't shown): "))
+        download = task["kind"] == "download"
+        text = _ask("  Press Enter once the file has downloaded: " if download else "  Paste it here (it isn't shown): ")
+        if not _open_now(step.get("hours")):
+            log("  too late: its hours have closed, so the new key wasn't used or saved. You'll be asked for it again")
+            raise _Later
+        reply = jobs.submit(task["id"], latest_download=True) if download else jobs.submit(task["id"], text)
         log(f"  {clean(reply['message'])}")
         if reply["ok"]:
             return
@@ -263,6 +303,37 @@ def _wait(jid, sid, log):
         time.sleep(3)
 
 
+def _still_works(sid, spec, tries=3):
+    """Is the leaked value of an automatic key still accepted, though rotor has retired it? A provider can need a moment;
+    one with a grace period is meant to accept it for a while, and says so in its message."""
+    if providers.make(sid, engine.resolve_config(spec), {"open": False}).grace:
+        return False
+    for left in reversed(range(tries)):
+        if not jobs._old_status(HELD, sid, spec):
+            return False
+        if left:
+            time.sleep(10)
+    return True
+
+
+def _confirm_dead(sid, log):
+    """Don't go on until the leaked value is dead. The provider's answer counts where rotor can ask; a person's word
+    only where it can't."""
+    spec = engine.registry()[sid]
+    where = f" at {spec['url']}" if spec.get("url") else " at the provider"
+    can_ask = jobs._has_check(spec) and jobs.get_secret(HELD, sid) is not None
+    while can_ask:
+        live = jobs._old_status(HELD, sid, spec)
+        if live is False:
+            log("  the provider refuses the leaked key now")
+            return
+        log(f"  the leaked key still works. Retire it{where}: {spec.get('retire', 'delete it, or wait for it to expire.')}" if live
+            else "  couldn't tell whether the leaked key is dead (the provider didn't answer)")
+        _ask("  Press Enter to ask the provider again (Ctrl-C to leave it for later): ")
+    if not _yes(f"rotor can't ask the provider about the leaked key. Have you made sure{where} that it no longer works?"):
+        raise RotorError(f"{sid} isn't finished: the leaked key may still work. {CARRY_ON}")
+
+
 def _by_hand(step, why, log):
     """The value in use is already a new one but rotor didn't see the leaked one retired. Rotating again would replace
     the good key and leave the leaked one alive, so a person finishes it."""
@@ -270,8 +341,9 @@ def _by_hand(step, why, log):
     log(f"  A new value is already in use, but the leaked one was never confirmed dead{': ' + why if why else ''}.")
     log(f"  `rotor where {sid}` shows which copies hold the new value. Once they all do, retire the leaked one"
         + (f" at {spec['url']}" if spec.get("url") else "") + f": {spec.get('retire', 'delete the old key at the provider.')}")
-    if not _yes("Does every copy hold the new value, and is the leaked one deleted?"):
+    if not _yes("Does every copy hold the new value?"):
         raise RotorError(f"{sid} isn't finished. {CARRY_ON}")
+    _confirm_dead(sid, log)
     _check(step, "with the old key gone", CARRY_ON, log=log)
 
 
@@ -282,28 +354,46 @@ def replace(step, log=print):
     jid = _adopt(sid)
     if jid:
         log(f"  carrying on with {jid}")
-        if jobs.load(jid)["items"][sid]["stage"] in ("waiting", "ready"):
-            seen = {**seen, "old": _fingerprint(sid)}
+        stage = jobs.load(jid)["items"][sid]["stage"]
+        if stage in ("waiting", "ready"):
+            old = _current(sid)
+            if seen.get("old", _fingerprint(old)) != _fingerprint(old):
+                raise RotorError(f"{sid} already has a new value from an earlier sitting, and {jid} would replace that one. Skip "
+                                 f"{jid} in `rotor inbox`, then run `rotor sitting` again to finish with the leaked value")
+            _hold(sid, old)
+            seen = {**seen, "old": _fingerprint(old)}
         _remember(sid, **{**seen, "job": jid})
+        if stage == "waiting":
+            _in_hours(step)
+            if step["check"]:
+                _check(step, "before anything changes", "Nothing was changed; get the app working first", tries=1, log=log)
     else:
         last = ((jobs.load(seen["job"]) if seen.get("job") else None) or {"items": {}})["items"].get(sid, {})
         if last.get("stage") == "done":
             jid = seen["job"]  # deployed and retired, but its check hasn't passed yet
         else:
-            now = _fingerprint(sid)
+            old = _current(sid)
+            now = _fingerprint(old)
             if seen.get("old", now) != now or (last.get("stage") == "kept" and not seen.get("old")):
                 _by_hand(step, last.get("message", ""), log)
                 return
+            _in_hours(step)
             if step["check"]:
                 _check(step, "before anything changes", "Nothing was changed; get the app working first", tries=1, log=log)
             _ask("  Press Enter to start this key (Ctrl-C to stop here): ")
-            jid = _queue(sid, log)
+            _in_hours(step)
+            _hold(sid, old)
+            try:
+                jid = _queue(sid, log)
+            except BaseException:
+                jobs.drop_secret(HELD, sid)
+                raise
             _remember(sid, job=jid, old=now)
     while True:
         item = jobs.load(jid)["items"][sid]
         stage = item["stage"]
         if stage == "waiting":
-            _supply(jid, sid, item, log)
+            _supply(jid, step, item, log)
         elif stage in ("ready", "applying"):
             _wait(jid, sid, log)
         elif stage == "retire":
@@ -316,12 +406,16 @@ def replace(step, log=print):
                     log(f"  {clean(jobs.done(f'{jid}/{sid}')['message'])}")
         elif stage == "done":
             spec = engine.registry()[sid]
-            by_person = spec.get("provider") == "handoff"
-            if not (by_person and spec.get("retire")):  # otherwise the retire step has just said how it ended
+            if item["message"] != GONE:  # otherwise the retire step has just said how it ended
                 log(f"  {clean(item['message'])}")
-            if by_person and not spec.get("retire"):
-                log("  this entry has no retire: steps, so rotor didn't check that the old value is dead: make sure of it at the provider")
             _check(step, "after the change", f"Fix the app first. {CARRY_ON}", log=log)
+            if spec.get("provider") == "handoff":  # without retire: steps the job ends with nobody having looked at the old key
+                alive = item["message"] != GONE or jobs._old_status(HELD, sid, spec)
+            else:
+                alive = _still_works(sid, spec)
+            if alive:
+                _confirm_dead(sid, log)
+                _check(step, "with the old key gone", f"Fix the app first. {CARRY_ON}", log=log)
             return
         else:
             raise RotorError(f"{sid}: {stage}: {clean(item['message'])}. {CARRY_ON}")
@@ -348,12 +442,14 @@ def run(audit=None, log=print):
     try:
         for n, step in enumerate(p["todo"], 1):
             log(f"\n{n} of {len(p['todo'])}: {_name(step['id'])}")
-            if not _open_now(step.get("hours")):
+            try:
+                replace(step, log)
+            except _Later:
                 log(f"  left for later: only {step['hours']}")
                 later.append(step["id"])
                 continue
-            replace(step, log)
             _remember(step["id"], done=engine.now_iso() + "Z")
+            jobs.drop_secret(HELD, step["id"])
             finished.append(step["id"])
             log(f"  {step['id']} is done")
     finally:

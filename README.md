@@ -106,14 +106,18 @@ For each key it:
 3. deploys it and runs the check again, before you delete the old key;
 4. tells you how to delete the old key, asks the provider whether it's really gone, and runs the check once more.
 
-A failed check stops the sitting. Run it again to carry on: finished keys are skipped, and a half-done key continues
-from where it stood.
+A key counts as done only when the leaked value is dead. Where rotor has no way to ask the provider, it asks you.
+
+A failed check stops the sitting. Run it again to carry on: finished keys are skipped, and a half-done key comes first
+and continues from where it stood, even if a newer audit no longer lists it. If a finished key leaks again later, remove
+its entry from `~/.local/state/rotor/sitting.json` to put it back in the order.
 
 - **Checks** are data: an https page, the status it must answer and, optionally, text it must contain. With no check,
   you're asked to look at the app yourself.
 - **Only keys you put in `order:` are ever started.** Keys under `needs_decision:`, and entries with `confirm:`, are
   listed separately. So is any leaked key you haven't placed yet.
-- **`hours: "21:00-07:00"`** keeps a key for a quiet time; the sitting goes on to the next one.
+- **`hours: "21:00-07:00"`** keeps a key for a quiet time; the sitting goes on to the next one. A new key pasted after the
+  hours have closed isn't used. A key that is already deployed is finished off at any hour.
 - Automatic providers retire the old value as part of the deploy, before the sitting's check runs. To make rotor hold
   the old value back when the app is unwell, put the page under the entry's `health:` in the registry too.
 
@@ -199,8 +203,8 @@ shows each kind.
   where the script and its data go over ssh's stdin. Keychain writes use `security -i`.
 - **Fingerprints are keyed** (an HMAC with a random per-install key), so a fingerprint in a log or on screen can't be
   used to test password guesses.
-- **Pending values** are kept in Keychain between "you pasted it" and "it's deployed and verified". Logs and job files
-  hold only stages, messages and fingerprints.
+- **Pending values** are kept in Keychain between "you pasted it" and "it's deployed and verified". A sitting also keeps
+  the leaked value there until it is known to be dead. Logs and job files hold only stages, messages and fingerprints.
 - **Admin credentials** (see [One-time setup](#one-time-setup)) live only in Keychain, are read from stdin, are
   checked with a read-only call before they are stored, and are sent only to their own provider's API.
 - **File edits are safe:**

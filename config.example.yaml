@@ -38,7 +38,7 @@ sitting:
     shop: {url: "https://shop.example.com/health", status: 200, contains: '"ok":true'}   # contains is optional
   order:                    # registry ids, first to last
     - {id: openai, check: shop}
-    - {id: stripe, check: shop, hours: "21:00-07:00"}   # only started between these local times
+    - {id: stripe, check: shop, hours: "21:00-07:00"}   # only changed between these local times
     - discord-alerts        # no check: you're asked to look at the app yourself
   needs_decision:           # someone else has to agree first: listed, never started (so is any entry with confirm:)
     - partner-api-key

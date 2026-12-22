@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401  (must come before rotor)
 from _isolate import get, put
 import yaml
-from rotor import checks, cli, config, engine, jobs, places, sitting
+from rotor import checks, cli, config, engine, jobs, places, providers, sitting
 from test_jobs import EVENTS, JobsBase, NEW_H, OLD_H
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -210,9 +210,10 @@ class Run(SittingBase):
         out, end = self.rotor("sitting")
         self.assertIn("the leaked one was never confirmed dead", out)
         self.assertIn("isn't finished", end)
-        self.answers = ["y", ""]
+        self.answers = ["y", "", self.delete_old, ""]  # saying so isn't enough while the provider still accepts it
         out, end = self.rotor("sitting")
         self.assertIsNone(end, out)
+        self.assertIn("the leaked key still works", out)
         self.assertEqual(len([j for j in jobs.all_jobs() if "sec-h" in j["items"]]), 1, "the good new key wasn't replaced")
 
     def test_a_key_queued_with_others_is_not_taken_over(self):
@@ -242,6 +243,64 @@ class Run(SittingBase):
         self.assertIn("sec-a is done", out)
         self.assertEqual(self.value("KEY_H"), OLD_H)
 
+    def test_a_key_pasted_after_the_hours_closed_is_not_used(self):
+        self.sitting["order"] = [{"id": "sec-h", "check": "app", "hours": "21:00-07:00"}, {"id": "sec-a", "check": "app"}]
+        self.open = True
+
+        def slow():
+            self.open = False
+            return NEW_H
+        self.answers = ["", slow, ""]
+        with mock.patch.object(sitting, "_open_now", side_effect=lambda h: not h or self.open):
+            out, end = self.rotor("sitting")
+            self.assertIsNone(end, out)
+            self.assertIn("wasn't used or saved", out)
+            self.assertEqual(self.value("KEY_H"), OLD_H)
+            self.assertIn("sec-a is done", out)
+            self.rotor("sitting")  # still closed: the waiting job isn't asked about
+            self.assertEqual(self.prompts, [])
+            self.open = True
+            self.answers = [NEW_H, self.delete_old]
+            self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_a_deployed_key_is_finished_off_whatever_the_hour(self):
+        self.sitting["order"] = [{"id": "sec-h", "check": "app", "hours": "21:00-07:00"}]
+        self.answers = ["", NEW_H]
+        with mock.patch.object(sitting, "_open_now", return_value=True):
+            self.rotor("sitting")
+        self.answers = [self.delete_old]
+        with mock.patch.object(sitting, "_open_now", return_value=False):
+            self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_resuming_at_the_paste_checks_the_app_first(self):
+        self.answers = [""]
+        self.rotor("sitting")
+        self.down = [2]
+        self.answers = [NEW_H]
+        _, end = self.rotor("sitting")
+        self.assertIn("Nothing was changed", end)
+        self.assertEqual((self.prompts, self.value("KEY_H")), ([], OLD_H))
+
+    def test_an_unfinished_key_comes_first_whatever_a_newer_audit_says(self):
+        self.sitting["order"].reverse()
+        self.answers = ["", "", NEW_H]
+        self.down = [4, 5, 6]  # sec-a is done; sec-h is deployed and its app is down
+        self.assertIn("failed on the new key", self.rotor("sitting")[1])
+        progress = json.loads(get(os.path.join(self.state, "sitting.json")))
+        del progress["sec-a"]
+        put(os.path.join(self.state, "sitting.json"), json.dumps(progress))
+        put(self.audit, AUDIT.replace("sec-h: leaked value still works: rotate it", "sec-h: the app's current value is REFUSED by the provider"))
+        out, _ = self.rotor("sitting", "--plan")
+        self.assertLess(out.index("1. sec-h [started, not finished]"), out.index("2. sec-a"))
+        self.down = [7, 8, 9]
+        self.answers = ["", ""]
+        _, end = self.rotor("sitting")
+        self.assertIn("sec-h: the check app failed", end)
+        self.assertEqual((self.prompts, EVENTS.count(("create", "sec-a"))), ([], 1), "the next key isn't started")
+        for change in ({"order": ["sec-a"]}, {"needs_decision": ["sec-h"]}):
+            self.sitting = {**self.sitting, "needs_decision": [], **change}
+            self.assertIn("[started, not finished]", self.rotor("sitting", "--plan")[0], "never dropped without a word")
+
     def test_hours_can_run_past_midnight(self):
         at = lambda h: datetime.datetime(2026, 1, 1, h, 30)  # noqa: E731
         self.assertEqual([sitting._open_now("21:00-07:00", at(h)) for h in (6, 7, 20, 21, 23)], [True, False, False, True, True])
@@ -260,6 +319,91 @@ class Run(SittingBase):
         self.tty = mock.Mock(isatty=lambda: False)
         self.assertIn("terminal", self.rotor("sitting")[1])
         self.assertEqual(jobs.all_jobs(), [])
+
+
+class LeakedValueIsDead(SittingBase):
+    """A key is never done while the leaked value may still work."""
+
+    def edit(self, sid, **fields):
+        reg = yaml.safe_load(get(self.reg))
+        reg["secrets"][sid].update(fields)
+        put(self.reg, yaml.safe_dump({"secrets": {s: {k: v for k, v in e.items() if v} for s, e in reg["secrets"].items()}}))
+
+    def held(self, sid="sec-h"):
+        return jobs.get_secret(sitting.HELD, sid)
+
+    def test_without_retire_steps_the_provider_is_asked(self):
+        self.edit("sec-h", retire=None)
+        self.sitting["order"] = [{"id": "sec-h", "check": "app"}]
+        self.answers = ["", NEW_H, ""]  # Enter, but the old key was never deleted; then Ctrl-C
+        out, end = self.rotor("sitting")
+        self.assertEqual(end, "rotor: stopped")
+        self.assertIn("the leaked key still works", out)
+        self.assertIn("0 done in this sitting, 1 left", out)
+        self.assertNotIn("take leaked: true off", out)
+        self.assertIsNotNone(self.held())
+        self.edit("sec-h", retire="Delete it.")  # added later: the finished job still never saw the old key go
+        self.answers = [self.delete_old]
+        out, end = self.rotor("sitting")
+        self.assertIsNone(end, out)
+        self.assertIn("the provider refuses the leaked key now", out)
+        self.assertIn("ok with the old key gone", out)
+        self.assertEqual((len(jobs.all_jobs()), self.held()), (1, None))
+        self.assertNoSecrets()
+
+    def test_without_retire_steps_or_a_check_a_person_has_to_say_so(self):
+        self.edit("sec-h", retire=None, check=None)
+        self.sitting["order"] = [{"id": "sec-h", "check": "app"}]
+        self.answers = ["", NEW_H, ""]
+        out, end = self.rotor("sitting")
+        self.assertIn("the leaked key may still work", end)
+        self.assertNotIn("sec-h is done", out)
+        self.answers = ["y"]
+        self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_a_provider_that_does_not_answer_is_not_a_yes(self):
+        self.edit("sec-h", retire=None)
+        self.sitting["order"] = [{"id": "sec-h", "check": "app"}]
+        self.answers = ["", NEW_H, "y"]
+        with mock.patch.object(jobs, "_old_status", return_value=None):
+            out, end = self.rotor("sitting")
+        self.assertIn("the provider didn't answer", out)
+        self.assertEqual(end, "rotor: stopped")
+
+    def test_an_automatic_key_that_was_not_really_retired_is_not_done(self):
+        self.edit("sec-a", check="fakekey")
+        self.live |= {"old-a-0000000000", "new-sec-a-123456789"}
+        self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
+        self.answers = [""]
+        out, end = self.rotor("sitting")
+        self.assertIn("the leaked key still works", out)
+        self.assertEqual(end, "rotor: stopped")
+        self.live.discard("old-a-0000000000")
+        self.assertIn("sec-a is done", self.rotor("sitting")[0])
+
+    def test_an_automatic_key_with_a_grace_period_may_outlive_the_sitting(self):
+        self.edit("sec-a", check="fakekey")
+        self.live |= {"old-a-0000000000", "new-sec-a-123456789"}
+        self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
+        self.answers = [""]
+        with mock.patch.object(providers.PROVIDERS["fake"], "grace", 2):
+            self.assertIn("sec-a is done", self.rotor("sitting")[0])
+
+    def test_a_second_job_does_not_make_the_sitting_forget_the_leaked_value(self):
+        self.answers = ["", NEW_H]
+        with mock.patch.object(places, "verify", return_value={"local:x": False}):
+            self.rotor("sitting")
+        with contextlib.redirect_stdout(io.StringIO()):
+            jobs.queue(["sec-h"])
+        _, end = self.rotor("sitting")
+        self.assertIn("already has a new value from an earlier sitting", end)
+        self.assertEqual(self.held(), {"old": {"value": OLD_H}})
+
+    def test_the_leaked_value_is_not_kept_when_nothing_was_queued(self):
+        with mock.patch.object(jobs, "queue", return_value=None):
+            self.answers = [""]
+            self.assertIn("can't be rotated yet", self.rotor("sitting")[1])
+        self.assertIsNone(self.held())
 
 
 class NoValues(SittingBase):
