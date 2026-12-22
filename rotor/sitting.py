@@ -102,7 +102,7 @@ def _progress_file():
 
 
 def _progress():
-    """{secret id: {"job", "old", "by_hand", "done"}}. An unreadable file is an error: guessing "nothing done" would rotate again."""
+    """{secret id: {"job", "old", "done"}}. An unreadable file is an error: guessing "nothing done" would rotate again."""
     try:
         with open(_progress_file()) as f:
             return json.load(f)
@@ -369,14 +369,21 @@ def _refused(sid, tries=1):
     return False
 
 
-def _seen_dead(sid, item):
-    """For a job that ended as done: is the leaked value known to be dead, or does someone still have to make sure?"""
+def _event(jid, sid, item):
+    """What the job deployed, by fingerprint and place: kept on the job until its old key is gone, and in the log after."""
+    return item.get("event") or next((e for e in reversed(engine.history()) if e.get("job") == jid and e.get("secret") == sid), {})
+
+
+def _seen_dead(jid, sid, item):
+    """For a job that ended as done: is the leaked value known to be dead, or does someone still have to make sure? The job
+    speaks only for the value it replaced, which isn't the leaked one if the source was changed just before the deploy."""
     prov = _provider(sid)
-    if prov.automatic and (prov.grace or _own_secret(prov)):
+    same = _event(jid, sid, item).get("old") == _progress()[sid]["old"].split("+")
+    if same and prov.automatic and (prov.grace or _own_secret(prov)):
         return True  # it expires on a clock the provider has already started, or there is nothing left that accepts it
     if _can_ask(sid):
         return _refused(sid, tries=3 if prov.automatic else 1)
-    return item["message"] == GONE  # a person has just said so, or the job itself saw it refused
+    return same and item["message"] == GONE  # a person has just said so, or the job itself saw it refused
 
 
 def _confirm_dead(sid, log):
@@ -419,7 +426,6 @@ def _not_in_use(sid, log):
     except Exception as e:
         raise RotorError(f"{sid}: couldn't look at every copy ({jobs._why(e)}), so don't delete the old key yet. {CARRY_ON}")
     if left:
-        _remember(sid, by_hand=True)
         raise RotorError(f"{sid}: the leaked value is still in use, so don't delete it: {', '.join(left)}. Put the new value there "
                          f"(`rotor where {sid}` shows who has it) and redeploy. {CARRY_ON}")
 
@@ -429,38 +435,59 @@ def _why_kept(item):
     return re.sub(r"; (retire|delete) it .*", "", clean(item.get("message", "")))
 
 
-def _finish(step, jid, log):
+def _unrestarted(jid, sid, item):
+    """The places the job wrote that no restart is known for. rotor redeploys Railway services (not dormant ones) and
+    recreates the compose services that use the value; whatever reads any other copy may keep the leaked value until it is started again."""
+    prints, left = [agent.fingerprint(v) for v in _current(sid).values()], []
+    for name in _event(jid, sid, item).get("places") or ["any copy of it"]:  # nothing recorded: nothing is known
+        try:
+            pl = places.Place.parse(name)
+            redeployed = pl.kind == "railway" and pl.where not in config.railway_dormant()
+            if redeployed or any(places.plan_restarts([pl], fp)[0] for fp in prints):
+                continue
+        except Exception:
+            pass  # can't tell, so it's asked about
+        left.append(name)
+    return left
+
+
+def _finish(step, jid, log, deployed_now):
     """The only way a deployed key gets finished, however its job ended. The order matters: every app runs on the new value
     and is well, then no copy of the leaked value is left, and only then is anyone told to retire it.
 
     An app that wasn't restarted still runs on the leaked value and passes its check, whatever is stored. Only a deploy
-    rotor confirmed rules that out, so after any other, or once a person has changed a copy, the person has to say."""
+    rotor has just confirmed rules that out, and only where rotor restarts things. For anything else the person has to say:
+    for a deploy that wasn't confirmed, for a copy nothing was restarted for, and for a key a sitting comes back to, because
+    copies may have been changed by hand in between."""
     sid = step["id"]
     item = (jobs.load(jid) or {"items": {}})["items"].get(sid, {}) if jid else {}
     stage, dead = item.get("stage"), False
-    confirmed = stage in ("done", "retire") and not _progress()[sid].get("by_hand")
     if stage == "done":
         if item["message"] != GONE:
             log(f"  {clean(item['message'])}")
-        dead = _seen_dead(sid, item)
+        dead = _seen_dead(jid, sid, item)
     elif stage != "retire":
         log("  the new value is stored, but its deploy wasn't confirmed, so an app may still run on the leaked one"
             + (f": {_why_kept(item)}" if item else ""))
-    if not confirmed:
-        for question, then in (
-                (f"`rotor where {sid}` shows the copies rotor can read. Does every other copy, such as a GitHub secret, hold the new value?",
-                 "Put the new value there first"),
-                ("Has every app that uses this key been redeployed or restarted since the new value went in, and did that succeed?",
-                 "Redeploy or restart them first")):
-            if not _yes(question):
-                raise RotorError(f"{sid} isn't finished, so don't delete the old key yet. {then}. {CARRY_ON}")
-    _check(step, "after the change", ("" if dead else "The old key may still work, so don't delete it yet. ")
-           + f"Fix the app first. {CARRY_ON}", log=log)
+    keep = "" if dead else "The old key may still work, so don't delete it yet. "
+    if not deployed_now or stage not in ("done", "retire"):
+        if not _yes(f"`rotor where {sid}` shows the copies rotor can read. Does every other copy, such as a GitHub secret, hold the new value?"):
+            raise RotorError(f"{sid} isn't finished. {keep}Put the new value there first. {CARRY_ON}")
+        readers = "every app that uses this key"
+    else:
+        left = _unrestarted(jid, sid, item)
+        if left:
+            log("  the new value was written here, but rotor didn't restart anything that reads it: " + clean(", ".join(left)))
+        readers = "everything that keeps running and reads those copies" if left else ""
+    if readers and not _yes(f"Has {readers} been redeployed or restarted since the new value went in, and did that succeed?"):
+        raise RotorError(f"{sid} isn't finished. {keep}Redeploy or restart {readers} first. {CARRY_ON}")
+    _check(step, "after the change", f"{keep}Fix the app first. {CARRY_ON}", log=log)
     _not_in_use(sid, log)
     if not dead:
         if stage == "retire":
             _delete_old(jid, sid, item, log)
-        else:
+            dead = _seen_dead(jid, sid, jobs.load(jid)["items"][sid])
+        if not dead:
             _confirm_dead(sid, log)
         _check(step, "with the old key gone", f"Fix the app first. {CARRY_ON}", log=log)
         _not_in_use(sid, log)
@@ -484,7 +511,7 @@ def _delete_old(jid, sid, item, log):
 def _begin(sid, jid, old):
     """From here on the sitting knows which value is the leaked one, and which job is replacing it."""
     _hold(sid, old)
-    _remember(sid, job=jid, old=_fingerprint(old), by_hand=False)
+    _remember(sid, job=jid, old=_fingerprint(old))
 
 
 def _pick_up(step, jid, log):
@@ -519,7 +546,6 @@ def _start(step, jid, log):
     """Queue a key whose source holds the leaked value. jid: the job that replaced it before, if it has been put back."""
     sid, leaked = step["id"], _progress().get(step["id"], {}).get("old")
     if _stage(jid, sid) in ("retire", "done", "kept"):
-        _remember(sid, by_hand=True)  # until a new job has replaced it
         log("  the leaked value is back in use, so don't delete it at the provider. This key starts again, with another new value")
     _before(step, log)
     _ask("  Press Enter to start this key (Ctrl-C to stop here): ")
@@ -536,7 +562,7 @@ def _start(step, jid, log):
         if not leaked:  # a key that was started before stays unfinished, and its leaked value is still to be asked about
             jobs.drop_secret(HELD, sid)
         raise
-    _remember(sid, job=new, old=_fingerprint(old), by_hand=False)
+    _remember(sid, job=new, old=_fingerprint(old))
     return new
 
 
@@ -550,6 +576,7 @@ def replace(step, log=print):
     jid = seen.get("job")
     if _stage(jid, sid) not in UNDEPLOYED and (not seen.get("old") or _fingerprint(_current(sid)) == seen["old"]):
         jid = _start(step, jid, log)
+    deployed_now = _stage(jid, sid) in UNDEPLOYED
     while _stage(jid, sid) in UNDEPLOYED:
         item = jobs.load(jid)["items"][sid]
         if item["stage"] == "waiting":
@@ -558,9 +585,8 @@ def replace(step, log=print):
             _wait(jid, sid, log)
     if _fingerprint(_current(sid)) == _progress()[sid]["old"]:
         item = jobs.load(jid)["items"][sid]
-        _remember(sid, by_hand=True)
         raise RotorError(f"{sid}: the leaked value is still in use, so don't delete it ({item['stage']}: {_why_kept(item)}). {CARRY_ON}")
-    _finish(step, jid, log)
+    _finish(step, jid, log, deployed_now)
 
 
 # ---- the sitting --------------------------------------------------------------------------------------------
@@ -635,7 +661,8 @@ def _new_id(label, var, taken):
 
 def propose(audit=None, log=print):
     """Draft registry entries for the Railway secrets the audit didn't recognise, from their names alone. Nothing is read,
-    rotated or saved. FILL_IN isn't a page rotor will open, so an entry pasted in unfinished is refused, not half used."""
+    rotated or saved. FILL_IN isn't a page rotor will open, so an entry pasted in unfinished can't be queued. A check guessed
+    from the name is only a comment: `rotor check` would send the value to whichever provider it names."""
     found = {}  # (first service, variable) -> every service holding it
     for m in filter(None, map(UNKNOWN.match, _audit(audit)[0])):
         labels = m[2].split(", ")
@@ -646,8 +673,10 @@ def propose(audit=None, log=print):
     taken = set(engine.registry())
     log("# drafts from names only: check each one, then move it under secrets: in the registry")
     for (label, var), labels in found.items():
-        partner = var.replace("ACCESS_KEY_ID", "SECRET_ACCESS_KEY")
-        if var.endswith("SECRET_ACCESS_KEY") and (label, var.replace("SECRET_ACCESS_KEY", "ACCESS_KEY_ID")) in found:
+        check = None
+        aws = {"AWS", "SES"} & set(var.split("_"))  # other companies' storage uses the same two variable names
+        partner = var.replace("ACCESS_KEY_ID", "SECRET_ACCESS_KEY") if aws else var
+        if aws and var.endswith("SECRET_ACCESS_KEY") and (label, var.replace("SECRET_ACCESS_KEY", "ACCESS_KEY_ID")) in found:
             continue  # drafted with its id
         if partner != var and (label, partner) in found:
             note = "an AWS key pair: it needs an IAM user that rotor's AWS profile can manage"
@@ -660,8 +689,8 @@ def propose(audit=None, log=print):
             entry = {"provider": "handoff", "source": f"railway:{label}:{var}", "url": "FILL_IN",
                      "steps": "FILL_IN", "retire": "FILL_IN"}
             check = next((c for c in GUESSABLE if c.upper() in var and "WEBHOOK" not in var), None)
-            if check:
-                entry["check"] = check
         log(f"  # {note}" + (f"; the same value is also on {', '.join(clean(x) for x in labels[1:])}" if labels[1:] else ""))
         for line in yaml.safe_dump({sid: entry}, sort_keys=False, width=1000).splitlines():
             log(f"  {line}")
+        if check:
+            log(f"    # check: {check}  (a guess from the name; it sends the value to {check}, so uncomment it only if that's whose key it is)")

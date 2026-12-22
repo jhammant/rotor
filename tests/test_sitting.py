@@ -41,8 +41,10 @@ class SittingBase(JobsBase):
         put(self.audit, AUDIT)
         self.pages, self.down = [], []  # what the app was asked for, and which of those answers are failures (by number)
         self.answers = []  # what the person types, in order; a callable runs first and returns the text
+        self.restarted = "y"  # what the person says when asked about copies and restarts; None: it comes from answers
         self.spawn.side_effect = lambda: jobs.tick(lambda *_: None)
         tty = mock.Mock(isatty=lambda: True)
+        self.real_apply = places.apply
         for p in (mock.patch.dict(os.environ, {"ROTOR_CONFIG": self.config}), mock.patch.object(places, "apply", return_value={}),
                   mock.patch.object(checks, "http", self.http), mock.patch.object(sitting.getpass, "getpass", self.typed)):
             p.start()
@@ -61,6 +63,8 @@ class SittingBase(JobsBase):
 
     def typed(self, prompt=""):
         self.outputs.append(prompt)
+        if self.restarted and ("hold the new value?" in prompt or "redeployed or restarted" in prompt):
+            return self.restarted
         self.prompts.append(prompt)
         if not self.answers:
             raise KeyboardInterrupt
@@ -223,12 +227,13 @@ class Run(SittingBase):
         self.assertIn("the old key still works", out)
 
     def test_a_deploy_that_keeps_the_old_key_is_finished_by_hand_not_rotated_again(self):
+        self.restarted = None
         self.answers = ["", NEW_H, "n"]
         with mock.patch.object(places, "verify", return_value={"local:x": False}):
             out, end = self.rotor("sitting")
         self.assertIn("its deploy wasn't confirmed", out)
         self.assertIn("isn't finished", end)
-        self.answers = ["y", "y", "", self.delete_old, ""]  # saying so isn't enough while the provider still accepts it
+        self.answers = ["y", "y", "", self.delete_old, "", "y"]  # saying so isn't enough while the provider still accepts it
         out, end = self.rotor("sitting")
         self.assertIsNone(end, out)
         self.assertIn("the provider still accepts the leaked key", out)
@@ -384,6 +389,7 @@ class Run(SittingBase):
         self.assertEqual((EVENTS, jobs._active()), ([], {}))
 
     def test_finishing_by_hand_says_nothing_about_deleting_until_the_app_is_well(self):
+        self.restarted = None
         self.answers = ["", NEW_H]
         with mock.patch.object(places, "verify", return_value={"local:x": False}):
             self.rotor("sitting")
@@ -398,6 +404,7 @@ class Run(SittingBase):
 
     def deploy_fails(self, reason, **apply):
         """The new key is stored but the app still runs on the old one, so its check passes."""
+        self.restarted = None
         self.answers = ["", NEW_H, "y", "n"]
         with mock.patch.object(places, "apply", **apply), \
                 mock.patch.object(places, "plan_restarts", return_value=({(self.dir, "KEY_H"): ["web"]}, {}, [])):
@@ -406,7 +413,7 @@ class Run(SittingBase):
         self.assertIn("an app may still run on the leaked one", out)
         self.assertIn(reason, out)
         self.assertIn("redeployed or restarted", self.prompts[-1])
-        self.assertIn("don't delete the old key yet. Redeploy or restart them first", end)
+        self.assertIn("don't delete it yet. Redeploy or restart every app that uses this key first", end)
         self.assertNotIn("etire", out + end)
         self.assertNotIn("Delete the old key", out + end)
         self.answers = ["y", "y", self.delete_old, ""]
@@ -461,7 +468,7 @@ class Run(SittingBase):
         self.assertIn("isn't finished: its retire step was skipped", end)
         self.assertNotIn("sec-h is done", out)
         self.assertEqual(jobs.get_secret(sitting.HELD, "sec-h"), {"old": {"value": OLD_H}})
-        self.answers = ["y", "y", self.delete_old, ""]
+        self.answers = [self.delete_old, ""]
         self.assertIn("sec-h is done", self.rotor("sitting")[0])
 
     def test_hours_can_run_past_midnight(self):
@@ -565,11 +572,11 @@ class LeakedValueIsDead(SittingBase):
 
     def test_a_provider_with_its_own_check_is_asked_without_one_in_the_registry(self):
         self.edit("sec-a", provider="aws_ses_smtp", check=None)
-        sitting._hold("sec-a", {"id": "x", "password": "y"})
+        sitting._begin("sec-a", "j-x", {"id": "x", "password": "y"})
         with mock.patch.dict(providers.CHECKS, {"ses_smtp": lambda v, c: False}):
-            self.assertTrue(sitting._seen_dead("sec-a", {"message": "old key switched off"}))
+            self.assertTrue(sitting._seen_dead("j-x", "sec-a", {"message": "old key switched off"}))
         with mock.patch.dict(providers.CHECKS, {"ses_smtp": lambda v, c: None}):
-            self.assertFalse(sitting._seen_dead("sec-a", {"message": "old key switched off"}))
+            self.assertFalse(sitting._seen_dead("j-x", "sec-a", {"message": "old key switched off"}))
 
     def test_an_automatic_key_with_a_grace_period_may_outlive_the_sitting(self):
         self.live.add("old-a-0000000000")
@@ -643,22 +650,22 @@ class LeakedValueIsBack(SittingBase):
                 if listed:
                     self.edit("sec-h", also=[f"local:{copy}:APP_KEY"])
                 found = [] if listed else [(places.Place("local", copy, "APP_KEY"), sitting.agent.fingerprint(OLD_H))]
-                self.answers = ["y", "y"] if jobs.all_jobs() else ["", NEW_H]
+                self.answers = [] if jobs.all_jobs() else ["", NEW_H]
                 with mock.patch.object(sitting.jobs, "_scan", side_effect=lambda: self.fake_scan() + (found if self.value("KEY_H") == NEW_H else [])):
                     out, end = self.rotor("sitting")
                 self.assertIn(f"the leaked value is still in use, so don't delete it: local:{copy}:APP_KEY", end)
                 self.assertNotIn("Delete the old key", out)
 
-    def test_a_copy_changed_by_hand_is_followed_by_the_question_about_redeploying(self):
+    def test_a_key_come_back_to_is_asked_about_restarts(self):
+        self.restarted = None
         self.down = [2, 3, 4]
-        self.answers = ["", NEW_H]
-        self.rotor("sitting")
-        self.put_back()
-        self.rotor("sitting")  # sees it, and is stopped there
-        self.put_back(value=NEW_H)  # but the app isn't restarted
+        self.answers = ["", NEW_H, "y"]
+        self.assertIn("failed after the change", self.rotor("sitting")[1])
+        self.put_back()  # the app works again; later the new value goes back in, but the app isn't restarted
+        self.put_back(value=NEW_H)
         self.answers = ["y", "n"]
         out, end = self.rotor("sitting")
-        self.assertIn("Redeploy or restart them first", end)
+        self.assertIn("Redeploy or restart every app that uses this key first", end)
         self.assertNotIn("Delete the old key", out)
         self.answers = ["y", "y", self.delete_old]
         self.assertIn("sec-h is done", self.rotor("sitting")[0])
@@ -718,6 +725,91 @@ class LeakedValueIsBack(SittingBase):
         self.assertIn("sec-a is done", out)
 
 
+class Restarts(SittingBase):
+    """The real places.apply: nothing restarts what reads a plain file, so its app keeps the key it started with."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(places, "apply", self.real_apply)
+        p.start()
+        self.addCleanup(p.stop)
+        self.restarted = None
+
+    def test_a_copy_nothing_was_restarted_for_is_asked_about_before_the_old_key_goes(self):
+        self.answers = ["", NEW_H, ""]
+        out, end = self.rotor("sitting")
+        self.assertIn(f"didn't restart anything that reads it: local:{self.env}:KEY_H", out)
+        self.assertIn("don't delete it yet. Redeploy or restart everything that keeps running", end)
+        self.assertNotIn("Delete the old key", out + end)
+        self.assertEqual(len(self.pages), 1, "the check would pass on the old key, so it isn't run yet")
+        self.answers = ["y", "y", self.delete_old]
+        self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_a_confirmed_restart_answers_the_question_for_one_sitting(self):
+        self.answers = ["", NEW_H, "y", self.delete_old, "", "y"]
+        out, end = self.rotor("sitting")
+        self.assertIsNone(end, out)
+        self.assertIn("2 done in this sitting", out)
+
+    def test_an_app_secret_is_not_dead_while_an_app_may_still_run_on_it(self):
+        self.edit("sec-a", provider="random", check=None)
+        self.sitting["order"] = [{"id": "sec-a", "check": "app"}]
+        self.answers = ["", "n"]
+        out, end = self.rotor("sitting")
+        self.assertIn("sec-a isn't finished", end)
+        self.assertNotIn("don't delete", end)
+        self.assertNotIn("sec-a is done", out)
+
+    def test_only_places_with_a_known_restart_are_left_out(self):
+        env = f"local:{self.env}:KEY_H"
+        spots = ["railway:shop/web/production:KEY_H", "web1:/srv/app/.env:KEY_H", "web1:/etc/job.env:KEY_H", env,
+                 "github:me/app:KEY_H", "mcp:tool:KEY_H", "keychain:tool key", "railway:shop/old/production:KEY_H"]
+
+        def users(host, ops):
+            self.assertEqual((host, ops[0][1]["fp"]), ("web1", sitting.agent.fingerprint(OLD_H)))
+            path = ops[0][1]["path"]
+            return [["/srv/app", ["web"], []] if path.startswith("/srv") else [None, [], []]]
+        with mock.patch.object(config, "hosts", return_value={"web1": {}}), mock.patch.object(config, "runs_compose", return_value=True), \
+                mock.patch.object(config, "compose_root", return_value="/srv"), mock.patch.object(places, "run_agent", users), \
+                mock.patch.object(config, "railway_dormant", return_value={"shop/old/production"}), \
+                mock.patch.object(sitting, "_current", return_value={"value": OLD_H}):
+            self.assertEqual(sitting._unrestarted("j-x", "sec-h", {"event": {"places": spots}}), spots[2:])
+            self.assertEqual(sitting._unrestarted("j-x", "sec-h", {}), ["any copy of it"], "nothing recorded isn't nothing to restart")
+            with mock.patch.object(places, "run_agent", side_effect=OSError):
+                self.assertEqual(sitting._unrestarted("j-x", "sec-h", {"event": {"places": spots[:2]}}), spots[1:2])
+
+
+class SourceChangedAtThePaste(SittingBase):
+    """The job then replaced some other value, and seeing that one die says nothing about the leaked one."""
+    OTHER = "new-other-222222222"
+
+    def paste(self):
+        put(self.env, get(self.env).replace(OLD_H, self.OTHER))
+        return NEW_H
+
+    def delete_other(self):
+        self.live.discard(self.OTHER)
+        return ""
+
+    def test_the_leaked_value_is_still_asked_about(self):
+        self.live.add(self.OTHER)
+        self.sitting["order"] = [{"id": "sec-h", "check": "app"}]
+        self.answers = ["", self.paste, self.delete_other]
+        out, end = self.rotor("sitting")
+        self.assertIn("the provider still accepts the leaked key", out)
+        self.assertNotIn("sec-h is done", out)
+        self.answers = [self.delete_old]
+        self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_without_a_check_the_person_is_asked(self):
+        self.edit("sec-h", check=None)
+        self.sitting["order"] = [{"id": "sec-h", "check": "app"}]
+        self.answers = ["", self.paste, "", ""]
+        out, end = self.rotor("sitting")
+        self.assertIn("the leaked key may still work", end)
+        self.assertNotIn("sec-h is done", out)
+
+
 class NoValues(SittingBase):
     def test_no_value_reaches_the_screen_the_prompts_the_log_or_any_file(self):
         self.answers = [NEW_H, "new-refused-0000000", NEW_H, NEW_H, self.delete_old, ""]  # pasted too early and too late as well
@@ -743,9 +835,17 @@ class Propose(SittingBase):
         self.assertEqual(drafts["shop-mailer-aws"], {"provider": "aws_access_key", "check": "aws", "source": {
             "id": "railway:shop/web/production:MAILER_AWS_ACCESS_KEY_ID", "secret": "railway:shop/web/production:MAILER_AWS_SECRET_ACCESS_KEY"}})
         self.assertEqual(drafts["shop-stripe-key"]["source"], "railway:shop/web/production:SHOP_STRIPE_KEY")
-        self.assertEqual(drafts["shop-stripe-key"]["check"], "stripe")
+        self.assertNotIn("check", drafts["shop-stripe-key"], "a guess isn't active: rotor check would send the value there")
+        self.assertIn("# check: stripe", out)
         self.assertIn("also on shop/worker/staging", out)
         self.assertEqual((len(drafts), self.scan_calls), (2, []))
+
+    def test_a_pair_is_only_an_aws_one_if_it_says_so(self):
+        put(self.audit, AUDIT.replace("MAILER_AWS_", "STORE_"))
+        drafts = yaml.safe_load(self.rotor("propose")[0])
+        self.assertEqual([drafts[k]["provider"] for k in ("shop-store-access-key-id", "shop-store-secret-access-key")], ["handoff"] * 2)
+        put(self.audit, AUDIT.replace("MAILER_AWS_", "MAILER_SES_"))
+        self.assertEqual(yaml.safe_load(self.rotor("propose")[0])["shop-mailer-ses"]["provider"], "aws_access_key")
 
     def test_an_unfinished_draft_is_refused(self):
         with open(self.reg, "a") as f:
