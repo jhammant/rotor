@@ -103,15 +103,19 @@ For each key it:
 
 1. runs the app's check, and starts nothing if the app is already broken;
 2. prints every place the new value goes, the page to open and what to click, and takes the new key at a hidden prompt;
-3. deploys it and runs the check again, before you delete the old key;
-4. tells you how to delete the old key, asks the provider whether it's really gone, and runs the check once more.
+3. deploys it, runs the check again and looks for any copy still holding the leaked value;
+4. only then tells you how to delete the old key, asks the provider whether it's really gone, and runs the check once more.
 
-A key counts as done only when the leaked value is dead. Where rotor has no way to ask the provider, it asks you. The
-exception is a provider with a grace period (Clerk): the old key expires by itself, and rotor prints when.
+A key counts as done only when the leaked value is dead. Where rotor has no way to ask the provider, it asks you. There
+are two exceptions. With a provider that has a grace period (Clerk), the old key expires by itself and rotor prints when.
+With a `previous:` entry, the app accepts the old value for the hours set there, and rotor reminds you to take it out.
 
 A failed check stops the sitting. Run it again to carry on: finished keys are skipped, and a half-done key comes first
 and continues from where it stood, even if a newer audit no longer lists it. If a finished key leaks again later, remove
 its entry from `~/.local/state/rotor/sitting.json` to put it back in the order.
+
+If the app breaks on the new key, you can put the old value back. While the key is unfinished the next sitting sees that,
+tells you not to delete the old key, and starts the key again with another new value.
 
 - **Checks** are data: an https page, the status it must answer and, optionally, text it must contain. With no check,
   you're asked to look at the app yourself.
@@ -119,6 +123,8 @@ its entry from `~/.local/state/rotor/sitting.json` to put it back in the order.
   listed separately. So is any leaked key you haven't placed yet.
 - **`hours: "21:00-07:00"`** keeps a key for a quiet time; the sitting goes on to the next one. A new key pasted after the
   hours have closed isn't used. A key that is already deployed is finished off at any hour.
+- **A key queued outside the sitting** that is ready to deploy stops the sitting before it changes anything, because the
+  next deploy would take that key along without its check. A key rotated after the audit is listed, not rotated again.
 - Automatic providers retire the old value as part of the deploy, before the sitting's check runs. To make rotor hold
   the old value back when the app is unwell, put the page under the entry's `health:` in the registry too.
 
