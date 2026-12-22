@@ -117,6 +117,9 @@ its entry from `~/.local/state/rotor/sitting.json` to put it back in the order.
 If the app breaks on the new key, you can put the old value back. While the key is unfinished the next sitting sees that,
 tells you not to delete the old key, and starts the key again with another new value.
 
+If rotor couldn't confirm a deploy, or you had to change a copy yourself, it asks whether every app has been redeployed
+since. An app that wasn't still runs on the old key, so its check passes until that key is deleted.
+
 - **Checks** are data: an https page, the status it must answer and, optionally, text it must contain. With no check,
   you're asked to look at the app yourself.
 - **Only keys you put in `order:` are ever started.** Keys under `needs_decision:`, and entries with `confirm:`, are

@@ -228,7 +228,7 @@ class Run(SittingBase):
             out, end = self.rotor("sitting")
         self.assertIn("its deploy wasn't confirmed", out)
         self.assertIn("isn't finished", end)
-        self.answers = ["y", "", self.delete_old, ""]  # saying so isn't enough while the provider still accepts it
+        self.answers = ["y", "y", "", self.delete_old, ""]  # saying so isn't enough while the provider still accepts it
         out, end = self.rotor("sitting")
         self.assertIsNone(end, out)
         self.assertIn("the provider still accepts the leaked key", out)
@@ -388,13 +388,35 @@ class Run(SittingBase):
         with mock.patch.object(places, "verify", return_value={"local:x": False}):
             self.rotor("sitting")
         self.pages, self.down = [], [1, 2, 3]
-        self.answers = ["y", self.delete_old]
+        self.answers = ["y", "y", self.delete_old]
         out, end = self.rotor("sitting")
         self.assertIn("the check app failed after the change", end)
-        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.prompts), 2)
         self.assertNotIn("Delete the old key", out)
         self.assertNotIn("etire", out + end)
         self.assertIn(OLD_H, self.live)
+
+    def deploy_fails(self, reason, **apply):
+        """The new key is stored but the app still runs on the old one, so its check passes."""
+        self.answers = ["", NEW_H, "y", "n"]
+        with mock.patch.object(places, "apply", **apply), \
+                mock.patch.object(places, "plan_restarts", return_value=({(self.dir, "KEY_H"): ["web"]}, {}, [])):
+            out, end = self.rotor("sitting")
+        self.assertEqual(self.value("KEY_H"), NEW_H)
+        self.assertIn("an app may still run on the leaked one", out)
+        self.assertIn(reason, out)
+        self.assertIn("redeployed or restarted", self.prompts[-1])
+        self.assertIn("don't delete the old key yet. Redeploy or restart them first", end)
+        self.assertNotIn("etire", out + end)
+        self.assertNotIn("Delete the old key", out + end)
+        self.answers = ["y", "y", self.delete_old, ""]
+        self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_after_a_failed_build_the_person_is_asked_about_redeploying(self):
+        self.deploy_fails("(web)", return_value={f"{self.dir} (web)": "FAILED"})
+
+    def test_after_a_deploy_that_broke_off_the_person_is_asked_about_redeploying(self):
+        self.deploy_fails("deploy failed (OSError)", side_effect=OSError("build"))
 
     def test_a_kept_job_does_not_pass_on_its_advice_to_retire(self):
         for message in ("deployed and verified, but retiring the old value failed (X); retire it by hand",
@@ -420,6 +442,27 @@ class Run(SittingBase):
         for change in ({"order": ["sec-a"]}, {"needs_decision": ["sec-h"]}):
             self.sitting = {**self.sitting, "needs_decision": [], **change}
             self.assertIn("[started, not finished]", self.rotor("sitting", "--plan")[0], "never dropped without a word")
+
+    def test_hours_that_close_while_looking_for_copies_stop_the_change(self):
+        self.sitting["order"] = [{"id": "sec-a", "check": "app", "hours": "21:00-07:00"}]
+        self.answers = [""]
+        with mock.patch.object(sitting, "_open_now", side_effect=lambda h: not self.scan_calls):
+            out, end = self.rotor("sitting")
+        self.assertIsNone(end, out)
+        self.assertIn("left for later", out)
+        self.assertEqual((EVENTS, jobs._active(), self.value("KEY_A")), ([], {}, "old-a-0000000000"))
+
+    def test_a_retire_step_skipped_elsewhere_is_not_a_deleted_key(self):
+        def skipped():
+            jobs.skip(f"{self.job()['id']}/sec-h")
+            return ""
+        self.answers = ["", NEW_H, skipped]
+        out, end = self.rotor("sitting")
+        self.assertIn("isn't finished: its retire step was skipped", end)
+        self.assertNotIn("sec-h is done", out)
+        self.assertEqual(jobs.get_secret(sitting.HELD, "sec-h"), {"old": {"value": OLD_H}})
+        self.answers = ["y", "y", self.delete_old, ""]
+        self.assertIn("sec-h is done", self.rotor("sitting")[0])
 
     def test_hours_can_run_past_midnight(self):
         at = lambda h: datetime.datetime(2026, 1, 1, h, 30)  # noqa: E731
@@ -600,11 +643,38 @@ class LeakedValueIsBack(SittingBase):
                 if listed:
                     self.edit("sec-h", also=[f"local:{copy}:APP_KEY"])
                 found = [] if listed else [(places.Place("local", copy, "APP_KEY"), sitting.agent.fingerprint(OLD_H))]
-                self.answers = [] if jobs.all_jobs() else ["", NEW_H]
+                self.answers = ["y", "y"] if jobs.all_jobs() else ["", NEW_H]
                 with mock.patch.object(sitting.jobs, "_scan", side_effect=lambda: self.fake_scan() + (found if self.value("KEY_H") == NEW_H else [])):
                     out, end = self.rotor("sitting")
                 self.assertIn(f"the leaked value is still in use, so don't delete it: local:{copy}:APP_KEY", end)
                 self.assertNotIn("Delete the old key", out)
+
+    def test_a_copy_changed_by_hand_is_followed_by_the_question_about_redeploying(self):
+        self.down = [2, 3, 4]
+        self.answers = ["", NEW_H]
+        self.rotor("sitting")
+        self.put_back()
+        self.rotor("sitting")  # sees it, and is stopped there
+        self.put_back(value=NEW_H)  # but the app isn't restarted
+        self.answers = ["y", "n"]
+        out, end = self.rotor("sitting")
+        self.assertIn("Redeploy or restart them first", end)
+        self.assertNotIn("Delete the old key", out)
+        self.answers = ["y", "y", self.delete_old]
+        self.assertIn("sec-h is done", self.rotor("sitting")[0])
+
+    def test_a_named_copy_that_cannot_be_read_is_not_a_clean_one(self):
+        copy = os.path.join(self.dir, "copy.env")
+        put(copy, f"APP_KEY={OLD_H}\n")
+        self.edit("sec-h", also=[f"local:{copy}:APP_KEY"])
+        self.down = [2, 3, 4]
+        self.answers = ["", NEW_H]
+        self.rotor("sitting")
+        put(copy, f"APP_KEY={OLD_H}\n")
+        os.chmod(copy, 0)
+        out, end = self.rotor("sitting")
+        self.assertIn(f"couldn't look at every copy (nothing could be read at local:{copy}:APP_KEY), so don't delete", end)
+        self.assertNotIn("Delete the old key", out)
 
     def test_while_the_person_is_asked_whether_the_app_works(self):
         def fix_it():
