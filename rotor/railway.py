@@ -1,5 +1,5 @@
 """Railway GraphQL: services by label (project/service/environment), variables, staged writes, redeploys."""
-import json, os, time, urllib.request
+import glob, json, os, shutil, subprocess, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from . import config
 
@@ -13,13 +13,41 @@ def available():
     return os.path.exists(TOKEN_FILE)
 
 
+def _cli():
+    """The Railway CLI and the folder to put on PATH for it. A background job's PATH has neither asdf (so its shim
+    fails) nor node (which the npm-installed CLI needs), so look in asdf's node installs too."""
+    found = shutil.which("railway")
+    if found and "/.asdf/shims/" not in found:
+        return found, None
+    for bin_dir in sorted(glob.glob(os.path.expanduser("~/.asdf/installs/nodejs/*/bin")), reverse=True):
+        if os.path.exists(os.path.join(bin_dir, "railway")):
+            return os.path.join(bin_dir, "railway"), bin_dir
+    return found or "railway", None
+
+
+def _refresh():
+    """The Railway CLI's access token lasts about a day and the CLI renews it whenever it runs. rotor only reads the
+    token, so an expired one ("Not Authorized") is renewed by letting the CLI run a read-only command."""
+    cli, bin_dir = _cli()
+    env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ.get("PATH", "")) if bin_dir else None
+    try:
+        subprocess.run([cli, "whoami"], capture_output=True, timeout=60, check=False, env=env)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _token():
     with open(TOKEN_FILE) as f:
         user = json.load(f)["user"]
+    expires = user.get("tokenExpiresAt")
+    if isinstance(expires, (int, float)) and expires < time.time() + 120:
+        _refresh()
+        with open(TOKEN_FILE) as f:
+            user = json.load(f)["user"]
     return user.get("accessToken") or user.get("token")
 
 
-def gql(query, variables=None):
+def gql(query, variables=None, _retried=False):
     req = urllib.request.Request("https://backboard.railway.com/graphql/v2",
                                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
                                  headers={"Authorization": f"Bearer {_token()}", "Content-Type": "application/json",
@@ -27,7 +55,11 @@ def gql(query, variables=None):
     with urllib.request.urlopen(req, timeout=60) as r:
         d = json.load(r)
     if d.get("errors"):
-        raise RuntimeError(d["errors"][0].get("message"))
+        message = d["errors"][0].get("message")
+        if message == "Not Authorized" and not _retried:
+            _refresh()
+            return gql(query, variables, _retried=True)
+        raise RuntimeError(message)
     return d["data"]
 
 
