@@ -29,6 +29,9 @@ click-through keys whenever they are free (the RotorBar menu bar app, or `rotor 
 | `rotor tick` | One pass: deploy every job that has ready keys and nothing outstanding (or that `apply` was pressed on), notice old keys that are now refused, prune jobs finished 30+ days ago. Exits quietly if a rotation or tick is already running. |
 | `rotor rotate <id> [<id> ...] --go` | Rotate automatic-provider secrets in one run: one scan, one deploy per service, old values retired last. Without `--go` it's a dry run. Refuses `handoff` entries ("go through `rotor queue`") unless `--interactive`, which opens their pages and watches the clipboard. |
 | `rotor rotate --leaked --go` | Every registry entry marked `leaked: true`, in registry order. `confirm:` entries are listed as skipped unless `--confirmed`. |
+| `rotor sitting --plan [--audit FILE]` | The order a guided sitting would take the last audit's leaked keys in, what is already done, what needs a decision, and what nobody has placed yet. Touches nothing. The order comes from `sitting:` in `config.yaml`. |
+| `rotor sitting` | **The user's command, not Claude's.** Goes through that order in the user's own terminal: hidden prompt for each new key, deploy, the app's check, delete the old key, check again. Stops at the first failure; run again to carry on. |
+| `rotor propose [--audit FILE]` | Draft registry entries for the unregistered Railway secrets in the last audit, from names only. Prints YAML and saves nothing. |
 | `rotor list` | Registered secrets; automatic, click, or setup (automatic once its admin key is supplied); last rotated. |
 | `rotor inventory [--unregistered]` | Every secret-looking value grouped by fingerprint, with where it lives. |
 
@@ -70,6 +73,12 @@ clicked-through key even if rotor can't tell which account it is from; use only 
    Keychain (`rotor/pending/<job>/<secret>`) and under `~/.local/state/rotor/pending/` (0600, removed once verified), and
    the log says so. Never print those.
 
+**Many leaked keys at once.** When the user wants to go through them, refresh the audit (`bin/audit-job.sh`), run
+`rotor sitting --plan`, and agree the order and the app checks with them in `config.yaml` (`sitting:`, see
+`config.example.yaml`). Put a key that isn't theirs alone to change under `needs_decision:`. Then they run
+`rotor sitting` in their own terminal. If it stops, read the reason with them, fix the app, and have them run it again.
+Progress is in `~/.local/state/rotor/sitting.json`; remove an entry there only if that key has leaked again.
+
 For one automatic secret in a hurry, `rotor rotate <id> --go` (background) still works and does the same checks in one run.
 
 ## Rules
@@ -81,6 +90,7 @@ For one automatic secret in a hurry, `rotor rotate <id> --go` (background) still
 - Admin keys are the user's alone. Claude never sees, types or pastes one: never run `rotor setup <name>` with input,
   never `rotor inbox submit setup/...`, never read `rotor/admin/*` from Keychain, and never ask the user to paste an
   admin key into the chat. Queue the job; the user supplies the key in the Rotor app or their own terminal.
+- Never run `rotor sitting` without `--plan`, and never feed its prompts: every answer in it is the user's.
 - Never open a provider page or the Rotor app for the user, and don't send notifications about a queued job: the app shows it.
 - Entries with `confirm:` change something other people depend on (e.g. a partner's key). Get the user's go-ahead,
   then pass `--confirmed`.

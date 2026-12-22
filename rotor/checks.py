@@ -165,6 +165,19 @@ CHECKS = {name: fn for name, fn in globals().items()
           if callable(fn) and not name.startswith("_") and name not in ("http", "bearer", "form", "OPENER")}
 
 
+# ---- is the app well? ---------------------------------------------------------------------------
+
+def app_answers(c):
+    """Does an app's page answer as config.yaml says it must? c: url, status (default 200), contains (text the page must
+    have). Returns (ok, what it did); the page itself is never repeated, in case it says too much."""
+    code, body = http(c["url"], {"User-Agent": "rotor"})
+    if code != c.get("status", 200):
+        return False, f"answered {body if code is None else code}, not {c.get('status', 200)}"
+    if c.get("contains", "") not in body:
+        return False, f"answered {code} without the expected text"
+    return True, f"answered {code}"
+
+
 # ---- whose key is it? ---------------------------------------------------------------------------
 # A new key must belong to the same account as the old one. Otherwise anything that put a valid key from someone
 # else's account on the clipboard during a handoff would get deployed (for Stripe, payments would go to them).

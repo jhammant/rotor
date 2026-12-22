@@ -30,3 +30,15 @@ hosts:
     sudo: true
     container: {incus: jobs}   # or {docker: <container name>}: files inside a container on that host
     scan: ["/opt/jobs/*/.env"]
+
+# `rotor sitting` replaces the leaked keys the last audit listed, one at a time and in this order. It only starts keys
+# named under order:, and it stops at the first check that fails.
+sitting:
+  checks:                   # an app's own check: a page, and what it must answer
+    shop: {url: "https://shop.example.com/health", status: 200, contains: '"ok":true'}   # contains is optional
+  order:                    # registry ids, first to last
+    - {id: openai, check: shop}
+    - {id: stripe, check: shop, hours: "21:00-07:00"}   # only started between these local times
+    - discord-alerts        # no check: you're asked to look at the app yourself
+  needs_decision:           # someone else has to agree first: listed, never started (so is any entry with confirm:)
+    - partner-api-key

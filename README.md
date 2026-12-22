@@ -79,12 +79,46 @@ rotor where openai          # every copy of one secret, and what rotating it wou
 rotor queue --leaked        # queue every secret marked leaked: true
 rotor inbox                 # what's waiting for you (or use the Rotor app)
 rotor tick                  # deploy what's ready, notice retired keys (run this every few minutes)
+rotor sitting               # or do the leaked keys one at a time, with a check on the app after each
 ```
 
 The registry holds no values, but it is a map of your infrastructure: keep it private, out of any repo.
 
 To schedule it, run `rotor tick` every 5 minutes and `bin/audit-job.sh` weekly, with launchd, cron or anything else.
 The Rotor app also runs a tick every minute while it's open.
+
+### A guided sitting
+
+After a breach the hard part is the order, and knowing each app survived. `rotor sitting` reads the last audit and takes
+the leaked keys one at a time, in the order you set under `sitting:` in `config.yaml`
+(see [config.example.yaml](config.example.yaml)):
+
+```bash
+bin/audit-job.sh            # a fresh audit, saved where the sitting looks for it (or pass --audit FILE)
+rotor sitting --plan        # print the order and what it leaves out; touches nothing
+rotor sitting               # go through it, in your own terminal
+```
+
+For each key it:
+
+1. runs the app's check, and starts nothing if the app is already broken;
+2. prints every place the new value goes, the page to open and what to click, and takes the new key at a hidden prompt;
+3. deploys it and runs the check again, before you delete the old key;
+4. tells you how to delete the old key, asks the provider whether it's really gone, and runs the check once more.
+
+A failed check stops the sitting. Run it again to carry on: finished keys are skipped, and a half-done key continues
+from where it stood.
+
+- **Checks** are data: an https page, the status it must answer and, optionally, text it must contain. With no check,
+  you're asked to look at the app yourself.
+- **Only keys you put in `order:` are ever started.** Keys under `needs_decision:`, and entries with `confirm:`, are
+  listed separately. So is any leaked key you haven't placed yet.
+- **`hours: "21:00-07:00"`** keeps a key for a quiet time; the sitting goes on to the next one.
+- Automatic providers retire the old value as part of the deploy, before the sitting's check runs. To make rotor hold
+  the old value back when the app is unwell, put the page under the entry's `health:` in the registry too.
+
+`rotor propose` drafts registry entries for the unregistered Railway secrets in the same audit. It works from their
+names only, so check each draft and fill in the gaps before you use it.
 
 ### The Rotor app
 

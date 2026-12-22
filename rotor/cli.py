@@ -1,6 +1,6 @@
 """rotor: rotate secrets everywhere they live. Run `rotor <command> -h` for options."""
 import argparse, fcntl, getpass, glob, json, os, re, sys
-from . import admin, config, engine, jobs, places, providers
+from . import admin, config, engine, jobs, places, providers, sitting
 
 
 def lock_down():
@@ -107,6 +107,11 @@ def main(argv=None):
     p.add_argument("--unregistered", action="store_true", help="only values the registry doesn't know")
     p = sub.add_parser("audit", help="what needs doing: refused keys, leaked keys still live, old keys")
     p.add_argument("--max-age", type=int, default=90)
+    p = sub.add_parser("sitting", help="replace the leaked keys the last audit listed, one at a time, checking the app after each")
+    p.add_argument("--plan", action="store_true", help="only print the order")
+    p.add_argument("--audit", metavar="FILE", help="a saved audit (default: the one bin/audit-job.sh writes)")
+    p = sub.add_parser("propose", help="draft registry entries for the unregistered secrets the last audit listed, from names only")
+    p.add_argument("--audit", metavar="FILE", help="a saved audit (default: the one bin/audit-job.sh writes)")
     p = sub.add_parser("prune-backups", help="delete rotor's own file backups older than N days (they hold old secrets)")
     p.add_argument("--days", type=int, default=14)
     a = ap.parse_args(argv)
@@ -181,6 +186,13 @@ def main(argv=None):
         elif a.cmd == "audit":
             actions, _ = engine.audit(a.max_age)
             sys.exit(1 if actions else 0)
+        elif a.cmd == "sitting":
+            if a.plan:
+                sitting.show(sitting.plan(a.audit))
+            else:
+                sitting.run(a.audit)
+        elif a.cmd == "propose":
+            sitting.propose(a.audit)
         elif a.cmd == "prune-backups":
             for host in places.file_kinds():
                 n = places.run_agent(host, [["prune_backups", {"globs": config.scan_globs(host), "days": a.days}]])[0]

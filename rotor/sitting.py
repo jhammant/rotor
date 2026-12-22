@@ -1,0 +1,417 @@
+"""A guided sitting: replace the leaked keys the last audit listed, one at a time, in the order config.yaml gives.
+
+`rotor sitting` adds no new way to rotate. For each key it queues an ordinary job (jobs.py), takes the new value at a
+hidden prompt, waits for the deploy, runs the app's own check, and only then asks for the old key to be deleted. The
+check runs again once the old key is gone. The first failure stops the sitting.
+
+A key is only ever started if `sitting: order:` in config.yaml names it. Entries under needs_decision, or with a
+confirm: condition in the registry, are listed and never started.
+
+Progress is in <state>/sitting.json: job ids, times and short fingerprints, never values.
+"""
+import datetime, getpass, json, os, re, sys, time
+import yaml
+from . import agent, checks, config, engine, jobs, places
+from .places import clean
+from .providers import RotorError
+
+LEAKED = re.compile(r"^  (\S+): leaked value (?:still works|has no live check): rotate it$")
+UNKNOWN = re.compile(r"^  unregistered Railway secret: (\S+) on (.+?) \(register it")
+HOURS = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)")
+CARRY_ON = "Run `rotor sitting` again to carry on from here"
+TICK_EVERY = 60  # while waiting for a deploy: start a tick this often, in case the last one lost the lock or died
+
+
+# ---- the audit, the settings and what is already done ------------------------------------------------------
+
+def _audit(path=None):
+    """(the audit's lines, when it was written)."""
+    path = path or os.path.join(config.state_dir(), "audit-latest.txt")
+    try:
+        with open(path) as f:
+            return f.read().splitlines(), datetime.datetime.fromtimestamp(os.path.getmtime(path))
+    except (OSError, UnicodeDecodeError):
+        raise RotorError(f"can't read an audit at {path}: run bin/audit-job.sh, or save `rotor audit` to a file and pass --audit FILE")
+
+
+def _bad(why):
+    return RotorError(f"{config.path()}: sitting: {why}")
+
+
+def _keys(what, given, allowed):
+    if not isinstance(given, dict):
+        raise _bad(f"{what} should be a mapping")
+    extra = sorted(str(k) for k in set(given) - set(allowed))
+    if extra:
+        raise _bad(f"{what} has {', '.join(extra)}, which isn't one of {', '.join(allowed)}")
+
+
+def settings():
+    """The sitting: section of config.yaml, checked before anything is touched: {"checks", "order", "needs_decision"}."""
+    s = config.load().get("sitting") or {}
+    _keys("the section", s, ("checks", "order", "needs_decision"))
+    known, order, decide = s.get("checks") or {}, [], s.get("needs_decision") or []
+    if not isinstance(known, dict):
+        raise _bad("checks should be a mapping of names to checks")
+    for name, c in known.items():
+        _keys(f"check {name}", c, ("url", "status", "contains"))
+        if not str(c.get("url", "")).startswith("https://"):
+            raise _bad(f"check {name} needs an https url")
+        if type(c.get("status", 200)) is not int or not isinstance(c.get("contains", ""), str):
+            raise _bad(f"check {name}: status is a number and contains is text")
+    if not isinstance(s.get("order") or [], list) or not isinstance(decide, list):
+        raise _bad("order and needs_decision should be lists")
+    reg = engine.registry()
+    for step in s.get("order") or []:
+        step = {"id": step} if isinstance(step, str) else step
+        _keys("an order entry", step, ("id", "check", "hours"))
+        sid = step.get("id")
+        if sid not in reg:
+            raise _bad(f"order names {sid}, which isn't in the registry")
+        if sid in [s["id"] for s in order]:
+            raise _bad(f"order names {sid} twice")
+        if "check" in step and step["check"] not in known:
+            raise _bad(f"{sid} uses the check {step['check']}, which isn't under checks:")
+        if "hours" in step and not HOURS.fullmatch(str(step["hours"])):
+            raise _bad(f"{sid}: hours looks like \"21:00-07:00\"")
+        order.append(step)
+    return {"checks": known, "order": order, "needs_decision": decide}
+
+
+def _progress_file():
+    return os.path.join(config.state_dir(), "sitting.json")
+
+
+def _progress():
+    """{secret id: {"job", "old", "done"}}. An unreadable file is an error: guessing "nothing done" would rotate again."""
+    try:
+        with open(_progress_file()) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise RotorError(f"can't read {_progress_file()}, so what is already done is unknown; fix or remove it")
+
+
+def _remember(sid, **what):
+    data = _progress()
+    data.setdefault(sid, {}).update(what)
+    os.makedirs(config.state_dir(), mode=0o700, exist_ok=True)
+    jobs._write(_progress_file(), json.dumps(data, indent=1))
+
+
+def plan(audit=None):
+    """What a sitting would do: {"when", "todo": [order entries], "done": {id: time}, "decide": {id: why}, "unplaced": [ids]}."""
+    lines, when = _audit(audit)
+    leaked = [m[1] for m in map(LEAKED.match, lines) if m]
+    cfg, reg, progress = settings(), engine.registry(), _progress()
+    done = {sid: progress[sid]["done"] for sid in leaked if progress.get(sid, {}).get("done")}
+    decide = {}
+    for sid in leaked:
+        confirm = reg.get(sid, {}).get("confirm")
+        if sid not in done and (confirm or sid in cfg["needs_decision"]):
+            decide[sid] = str(confirm or "listed under needs_decision in config.yaml")
+    todo = [{**s, "check_name": s.get("check"), "check": cfg["checks"].get(s.get("check"))} for s in cfg["order"]
+            if s["id"] in leaked and s["id"] not in done and s["id"] not in decide]
+    placed = {s["id"] for s in todo} | set(done) | set(decide)
+    return {"when": when, "todo": todo, "done": done, "decide": decide, "unplaced": [s for s in leaked if s not in placed]}
+
+
+def _name(sid):
+    title = engine.registry().get(sid, {}).get("title")
+    return f"{sid} ({title})" if title else sid
+
+
+def show(p, log=print):
+    log(f"from the audit of {p['when']:%Y-%m-%d %H:%M}: {len(p['todo'])} to replace, {len(p['done'])} already done")
+    for n, s in enumerate(p["todo"], 1):
+        log(f"{n:3}. {_name(s['id'])}")
+        log(f"       check: {_describe(s)}" + (f"; only {s['hours']}" if s.get("hours") else ""))
+    if p["done"]:
+        log("already done:")
+        for sid, when in p["done"].items():
+            log(f"  {sid}: {when}")
+    if p["decide"]:
+        log("needs a decision (a sitting never starts these):")
+        for sid, why in p["decide"].items():
+            log(f"  {sid}: {why}")
+    if p["unplaced"]:
+        log("not in the order yet (a sitting never starts these; add each to order: or needs_decision: in config.yaml):")
+        for sid in p["unplaced"]:
+            log(f"  {sid}")
+
+
+# ---- one key ------------------------------------------------------------------------------------------------
+
+def _ask(prompt):
+    """Every prompt is hidden, not only the one for the key: a key pasted at the wrong moment must not show on screen."""
+    try:
+        return getpass.getpass(prompt).strip()
+    except EOFError:
+        raise KeyboardInterrupt
+
+
+def _yes(prompt):
+    return _ask(f"  {prompt} Type y if so, or Enter to stop here: ").lower() in ("y", "yes")
+
+
+def _describe(step):
+    c = step["check"]
+    if not c:
+        return "none set, so you'll be asked to look at the app yourself"
+    return (f"{step['check_name']}, {c['url']} answers {c.get('status', 200)}"
+            + (" with the expected text" if c.get("contains") else ""))
+
+
+def _check(step, when, advice, tries=3, log=print):
+    """Is the app well? Raises, which stops the sitting, if it isn't. An app can need a moment after a restart."""
+    if not step["check"]:
+        if not _yes(f"No check is set for {step['id']}. Open the app: does it work {when}?"):
+            raise RotorError(f"{step['id']}: the app isn't confirmed working {when}. {advice}")
+        return
+    for left in reversed(range(tries)):
+        ok, saw = checks.app_answers(step["check"])
+        if ok:
+            log(f"  check {step['check_name']}: ok {when} ({saw})")
+            return
+        if left:
+            time.sleep(10)
+    raise RotorError(f"{step['id']}: the check {step['check_name']} failed {when}: {step['check']['url']} {saw}. {advice}")
+
+
+def _fingerprint(sid):
+    """Short fingerprint of the value in use now, to tell whether it is still the leaked one."""
+    try:
+        values = [places.read(pl) for pl in engine.sources(engine.registry()[sid]).values()]
+    except Exception as e:
+        raise RotorError(f"{sid}: couldn't read the current value ({type(e).__name__}); nothing was changed")
+    if not all(values):
+        raise RotorError(f"{sid}: there is no current value at its source; nothing was changed")
+    return "+".join(engine.short(agent.fingerprint(v)) for v in values)
+
+
+def _adopt(sid):
+    """The unfinished job already holding this key (an earlier sitting, `rotor queue` or the app), or None. A job shared
+    with other keys isn't taken over: deploying it would deploy those too."""
+    jid = jobs._active().get(sid)
+    job = jobs.load(jid) if jid else None
+    if not job:
+        return None
+    others = [s for s, item in job["items"].items() if s != sid and item["stage"] not in jobs.FINAL]
+    if others:
+        raise RotorError(f"{sid} is already queued in {jid} with {', '.join(others)}; finish or skip that job in `rotor inbox` first")
+    return jid
+
+
+def _queue(sid, log):
+    """Queue one key. jobs.queue prints every place the new value goes; its closing advice is for the app, so not shown."""
+    lines = []
+
+    def show_plan(line):
+        lines.append(line)
+        if not any(x.startswith("queued ") for x in lines):
+            log(line)
+    job = jobs.queue([sid], {"reason": "leaked (sitting)"}, show_plan)
+    if job is None:
+        raise RotorError(f"{sid} can't be rotated yet (the reason is above). If it needs one of `rotor queue`'s options, queue "
+                         "it yourself with that option; the next sitting picks the job up")
+    if any(x.startswith("  ? ") for x in lines):
+        try:
+            clear = _yes("The ? lines are GitHub secrets with the same name. Have you checked that none of them holds this key?")
+        except KeyboardInterrupt:
+            jobs.skip(f"{job['id']}/{sid}")  # not left queued with the question unanswered
+            raise
+        if not clear:
+            jobs.skip(f"{job['id']}/{sid}")
+            raise RotorError(f"{sid}: add the GitHub secrets that hold it under also: in the registry first. Nothing was changed")
+        jobs.update(job["id"], lambda j: j["options"].update(accept_suspects=True))
+    return job["id"]
+
+
+def _task(jid, sid, item):
+    wanted = f"{jobs.SETUP}/{item['needs']}" if item.get("kind") == "setup" else f"{jid}/{sid}"
+    task = next((t for t in jobs.inbox()["tasks"] if t["id"] == wanted), None)
+    if not task:
+        raise RotorError(f"{sid}: its task has gone from the inbox. {CARRY_ON}")
+    return task
+
+
+def _supply(jid, sid, item, log):
+    """Show what to click and take the new value at the hidden prompt until rotor accepts it."""
+    task = _task(jid, sid, item)
+    log(f"  page: {task['url']}\n  do this: {task['steps']}")
+    while True:
+        if task["kind"] == "download":
+            _ask("  Press Enter once the file has downloaded: ")
+            reply = jobs.submit(task["id"], latest_download=True)
+        else:
+            reply = jobs.submit(task["id"], _ask("  Paste it here (it isn't shown): "))
+        log(f"  {clean(reply['message'])}")
+        if reply["ok"]:
+            return
+
+
+def _wait(jid, sid, log):
+    """Wait for the deploy, which runs in a separate `rotor tick`, so stopping here doesn't cut it off."""
+    log("  deploying; a hosted build can take 15 minutes (Ctrl-C leaves it running)")
+    started = None
+    while jobs.load(jid)["items"][sid]["stage"] in ("ready", "applying"):
+        if started is None or time.time() - started > TICK_EVERY:
+            jobs._start_tick()
+            started = time.time()
+            continue
+        time.sleep(3)
+
+
+def _by_hand(step, why, log):
+    """The value in use is already a new one but rotor didn't see the leaked one retired. Rotating again would replace
+    the good key and leave the leaked one alive, so a person finishes it."""
+    sid, spec = step["id"], engine.registry()[step["id"]]
+    log(f"  A new value is already in use, but the leaked one was never confirmed dead{': ' + why if why else ''}.")
+    log(f"  `rotor where {sid}` shows which copies hold the new value. Once they all do, retire the leaked one"
+        + (f" at {spec['url']}" if spec.get("url") else "") + f": {spec.get('retire', 'delete the old key at the provider.')}")
+    if not _yes("Does every copy hold the new value, and is the leaked one deleted?"):
+        raise RotorError(f"{sid} isn't finished. {CARRY_ON}")
+    _check(step, "with the old key gone", CARRY_ON, log=log)
+
+
+def replace(step, log=print):
+    """Take one key from wherever it stands to done, or raise. Safe to call again after any interruption."""
+    sid = step["id"]
+    seen = _progress().get(sid, {})
+    jid = _adopt(sid)
+    if jid:
+        log(f"  carrying on with {jid}")
+        if jobs.load(jid)["items"][sid]["stage"] in ("waiting", "ready"):
+            seen = {**seen, "old": _fingerprint(sid)}
+        _remember(sid, **{**seen, "job": jid})
+    else:
+        last = ((jobs.load(seen["job"]) if seen.get("job") else None) or {"items": {}})["items"].get(sid, {})
+        if last.get("stage") == "done":
+            jid = seen["job"]  # deployed and retired, but its check hasn't passed yet
+        else:
+            now = _fingerprint(sid)
+            if seen.get("old", now) != now or (last.get("stage") == "kept" and not seen.get("old")):
+                _by_hand(step, last.get("message", ""), log)
+                return
+            if step["check"]:
+                _check(step, "before anything changes", "Nothing was changed; get the app working first", tries=1, log=log)
+            _ask("  Press Enter to start this key (Ctrl-C to stop here): ")
+            jid = _queue(sid, log)
+            _remember(sid, job=jid, old=now)
+    while True:
+        item = jobs.load(jid)["items"][sid]
+        stage = item["stage"]
+        if stage == "waiting":
+            _supply(jid, sid, item, log)
+        elif stage in ("ready", "applying"):
+            _wait(jid, sid, log)
+        elif stage == "retire":
+            _check(step, "on the new key", f"The old key still works, so don't delete it yet. Fix the app first. {CARRY_ON}", log=log)
+            task = _task(jid, sid, item)
+            log(f"  now delete the old key at {task['url'] or 'the provider'}\n  do this: {task['steps']}")
+            while jobs.load(jid)["items"][sid]["stage"] == "retire":
+                _ask("  Press Enter once it's deleted (Ctrl-C to leave it for later): ")
+                if jobs.load(jid)["items"][sid]["stage"] == "retire":  # a tick may have noticed it already
+                    log(f"  {clean(jobs.done(f'{jid}/{sid}')['message'])}")
+        elif stage == "done":
+            spec = engine.registry()[sid]
+            by_person = spec.get("provider") == "handoff"
+            if not (by_person and spec.get("retire")):  # otherwise the retire step has just said how it ended
+                log(f"  {clean(item['message'])}")
+            if by_person and not spec.get("retire"):
+                log("  this entry has no retire: steps, so rotor didn't check that the old value is dead: make sure of it at the provider")
+            _check(step, "after the change", f"Fix the app first. {CARRY_ON}", log=log)
+            return
+        else:
+            raise RotorError(f"{sid}: {stage}: {clean(item['message'])}. {CARRY_ON}")
+
+
+# ---- the sitting --------------------------------------------------------------------------------------------
+
+def _open_now(hours, now=None):
+    """Is it inside "21:00-07:00" (local time, and it may run past midnight)? No hours means any time."""
+    if not hours:
+        return True
+    start, end = hours.split("-")
+    now = (now or datetime.datetime.now()).strftime("%H:%M")
+    return start <= now < end if start <= end else now >= start or now < end
+
+
+def run(audit=None, log=print):
+    if not sys.stdin.isatty():
+        raise RotorError("a sitting needs you at a terminal, because you paste each new key in yourself; "
+                         "`rotor sitting --plan` only prints the order")
+    p = plan(audit)
+    show(p, log)
+    finished, later = [], []
+    try:
+        for n, step in enumerate(p["todo"], 1):
+            log(f"\n{n} of {len(p['todo'])}: {_name(step['id'])}")
+            if not _open_now(step.get("hours")):
+                log(f"  left for later: only {step['hours']}")
+                later.append(step["id"])
+                continue
+            replace(step, log)
+            _remember(step["id"], done=engine.now_iso() + "Z")
+            finished.append(step["id"])
+            log(f"  {step['id']} is done")
+    finally:
+        log(f"\n{len(finished)} done in this sitting, {len(p['todo']) - len(finished)} left"
+            + (f" ({', '.join(later)} only at the hours set)" if later else ""))
+        if finished:
+            log(f"take leaked: true off {', '.join(finished)} in the registry, or the audit keeps listing them")
+
+
+# ---- entries for secrets the registry doesn't know -----------------------------------------------------------
+
+GUESSABLE = ("openrouter", "stripe", "anthropic", "openai", "perplexity", "resend", "sendgrid", "turnstile")
+
+
+def _new_id(label, var, taken):
+    """project-var, e.g. shop-smtp-password, without saying the project twice and never an id already in use."""
+    project, _, rest = label.partition("/")
+    env = rest.rpartition("/")[2]
+    words = [project] + ([env] if env not in ("", "production") else [])
+    base = var if not var.lower().replace("_", "-").startswith(project.lower() + "-") else var[len(project) + 1:]
+    sid = re.sub(r"[^a-z0-9.]+", "-", "-".join(words + [base]).lower()).strip("-")
+    n = 2
+    unique = sid
+    while unique in taken:
+        unique, n = f"{sid}-{n}", n + 1
+    taken.add(unique)
+    return unique
+
+
+def propose(audit=None, log=print):
+    """Draft registry entries for the Railway secrets the audit didn't recognise, from their names alone. Nothing is read,
+    rotated or saved. FILL_IN isn't a page rotor will open, so an entry pasted in unfinished is refused, not half used."""
+    found = {}  # (first service, variable) -> every service holding it
+    for m in filter(None, map(UNKNOWN.match, _audit(audit)[0])):
+        labels = m[2].split(", ")
+        found[labels[0], m[1]] = labels
+    if not found:
+        log("# the audit lists no unregistered Railway secrets")
+        return
+    taken = set(engine.registry())
+    log("# drafts from names only: check each one, then move it under secrets: in the registry")
+    for (label, var), labels in found.items():
+        partner = var.replace("ACCESS_KEY_ID", "SECRET_ACCESS_KEY")
+        if var.endswith("SECRET_ACCESS_KEY") and (label, var.replace("SECRET_ACCESS_KEY", "ACCESS_KEY_ID")) in found:
+            continue  # drafted with its id
+        if partner != var and (label, partner) in found:
+            note = "an AWS key pair: it needs an IAM user that rotor's AWS profile can manage"
+            sid = _new_id(label, var.replace("_ACCESS_KEY_ID", ""), taken)
+            entry = {"provider": "aws_access_key", "check": "aws",
+                     "source": {"id": f"railway:{label}:{var}", "secret": f"railway:{label}:{partner}"}}
+        else:
+            note = "if the app makes this value up itself, use only provider: random and the source"
+            sid = _new_id(label, var, taken)
+            entry = {"provider": "handoff", "source": f"railway:{label}:{var}", "url": "FILL_IN",
+                     "steps": "FILL_IN", "retire": "FILL_IN"}
+            check = next((c for c in GUESSABLE if c.upper() in var and "WEBHOOK" not in var), None)
+            if check:
+                entry["check"] = check
+        log(f"  # {note}" + (f"; the same value is also on {', '.join(clean(x) for x in labels[1:])}" if labels[1:] else ""))
+        for line in yaml.safe_dump({sid: entry}, sort_keys=False, width=1000).splitlines():
+            log(f"  {line}")
